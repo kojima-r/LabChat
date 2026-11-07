@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import type { CubismLive2DModel, ViewTransform } from "../cubism/CubismLive2DModel";
 // こちらは Framework に依存しない純粋な計算なので静的で良い
 import { opennessFromRms, rms, smoothOpenness } from "../cubism/lipSyncMath";
-import { mouthTarget, vowelAt, type VowelSpan } from "../cubism/vowelMouth";
+import { frameMouthTarget, vowelAt, type VowelSpan } from "../cubism/vowelMouth";
 import {
   DEFAULT_MODEL_ID,
   defaultFormOf,
@@ -399,8 +399,15 @@ export default function Live2DCanvas({
         const meter = meterRef.current;
         const mouth = mouthRef.current;
         if (ls) {
-          const vowel = vowelAt(ls.timeline, ls.audio.currentTime);
-          const target = mouthTarget(vowel, cfg.lipSyncRest);
+          // 再生が終わったあともタイムラインが残っていることがある。その場合は区間外として
+          // 休みの口（理研リグでは Form -1 の「－」）を追い続けてしまうので、鳴っているか
+          // どうかで中立へ落とす（0.1.1 の frameMouthTarget と同じ扱い）。
+          const playing = !ls.audio.paused && !ls.audio.ended;
+          const vowel = playing ? vowelAt(ls.timeline, ls.audio.currentTime) : null;
+          const target = frameMouthTarget(playing, vowel, 0, {
+            hasTimeline: true,
+            rest: cfg.lipSyncRest,
+          });
           mouth.open = smoothOpenness(mouth.open, target.open);
           mouth.form = smoothOpenness(mouth.form, target.form);
           model.setLipSync(mouth.open, mouth.form);
@@ -549,6 +556,7 @@ export default function Live2DCanvas({
         settingsUrl: target.settingsUrl,
         patchSettings: target.patchSettings,
         manualBlink: target.manualBlink,
+        lockedActions: target.lockedActions,
         log: (msg) => dlog(" ", msg),
         warn: (msg, ...rest) => dwarn(" ", msg, ...rest),
       });
@@ -596,9 +604,9 @@ export default function Live2DCanvas({
   // ====== モーション / 表情 / 形態 の適用 ======
   //
   // 3つのレイヤーへの振り分けをここ1箇所で決める（デモの3層構成に対応）:
-  //   背景  … 形態と対になる待機ループ。形態が変わったときだけ差し替える
-  //   前景  … 表情＝保持ポーズ。exp3 を持つモデルは独立した exp3 レイヤーへ流す
-  //   単発  … motion prop。終わると Framework 側でオーバーレイが外れ保持ポーズへ戻る
+  //   背景  … 待機ループ2本を常時回し、形態に応じて重みだけをブレンドする
+  //   前景  … 保持ポーズ。表情、形態遷移、説明/考える がここを共有する（ベンダーの設計）
+  //   単発  … あいさつ/驚き/うなずき。終わるとオーバーレイが外れ保持ポーズへ戻る
   const lastAppliedRef = useRef({
     modelId: "",
     form: "",
@@ -633,15 +641,39 @@ export default function Live2DCanvas({
         ` [${[reloaded && "reloaded", formChanged && "form", motionChanged && "motion", expressionChanged && "expression"].filter(Boolean).join(",") || "変化なし"}]`,
     );
 
-    // --- 背景レイヤー: 形態と対になる待機ループ ---
-    if (cfg.resolveIdle && (reloaded || formChanged)) {
-      const idle = cfg.resolveIdle(formKey);
-      if (idle) void model.playIdle(idle.group, idle.index);
-      else model.stopIdle();
+    // --- 前景: 形態の切り替え（ベンダーの `<from>_To_<to>` 遷移モーション）---
+    // 背景の待機ループはこの遷移モーションの実長にかけて混ぜ替える。固定のフェード時間を
+    // 決め打ちせず、ベンダーが遷移に持たせた長さにそのまま合わせる。
+    const idleMix = cfg.idle ? cfg.idle.mixForForm(formKey) : 0;
+    if (cfg.idle && reloaded) {
+      // 読み込み直後は2本とも開始する（以後は止めない。止めると位相が跳ぶ）
+      void model.playIdle(cfg.idle.base, cfg.idle.overlay, idleMix);
+    } else if (!cfg.idle && reloaded) {
+      model.stopIdle();
+    }
+    let playedTransition = false;
+    if (formChanged) {
+      const transition = cfg.resolveFormTransition?.(last.form, formKey);
+      if (transition) {
+        playedTransition = true;
+        void model
+          .playMotion(transition.group, transition.index, {
+            layer: transition.layer ?? "foreground",
+            loop: transition.loop,
+          })
+          .then((duration) => {
+            // 遷移が流れなかった場合でも待機ループの重みは合わせる
+            model.setIdleMix(idleMix, duration ?? 0);
+          });
+      } else {
+        model.setIdleMix(idleMix, 0);
+      }
     }
 
     // --- 前景レイヤー（= 表情。保持ポーズ）---
-    if (reloaded || formChanged || expressionChanged) {
+    // 形態遷移を流した直後は上書きしない。遷移モーションの行き先が「その形態の素の
+    // 立ち姿」なので、すぐ表情を重ねると遷移が一瞬で潰れてしまう。
+    if ((reloaded || formChanged || expressionChanged) && !(playedTransition && !expressionChanged)) {
       if (cfg.resolveExpression) {
         // .exp3.json を持つモデル: モーションと独立したレイヤーに当てる
         const expId = cfg.resolveExpression(expressionName);
@@ -657,11 +689,13 @@ export default function Live2DCanvas({
         // exp3 を持たないモデル: ベンダーの喜怒哀楽モーションを保持ポーズとして前景に置く
         const entry = cfg.resolveExpressionMotion(expressionName, formKey);
         if (entry) {
-          void model.playMotion(entry.group, entry.index, { layer: "foreground" }).then((ok) => {
-            onExpressionPhaseChangeRef.current?.(
-              ok ? `motion:${entry.group}` : `motion:failed(${entry.group})`,
-            );
-          });
+          void model
+            .playMotion(entry.group, entry.index, { layer: "foreground", loop: entry.loop })
+            .then((duration) => {
+              onExpressionPhaseChangeRef.current?.(
+                duration !== null ? `motion:${entry.group}` : `motion:failed(${entry.group})`,
+              );
+            });
         } else {
           onExpressionPhaseChangeRef.current?.(`none:${expressionName}`);
         }
@@ -670,24 +704,36 @@ export default function Live2DCanvas({
       }
     }
 
-    // --- 単発レイヤー（= motion prop）---
-    // 終了後は Framework 側でオーバーレイが外れ、前景の保持ポーズがそのまま戻る。
-    if (motionChanged && motionName !== "neutral") {
-      const entry = cfg.resolveMotion(motionName, formKey);
+    // --- motion prop ---
+    // ベンダーがどう作ったかでレイヤーが変わる（FileMotionEntry.layer）:
+    //   action     … あいさつ/驚き/うなずき。重ねて再生し、終わると保持ポーズへ戻る
+    //   foreground … 説明/考える/喜怒哀楽。保持ポーズそのものを差し替える
+    // そのため foreground 側の motion は表情と同じレイヤーを奪い合う（ベンダーの設計通り）。
+    if (motionChanged) {
+      const entry = motionName === "neutral" ? null : cfg.resolveMotion(motionName, formKey);
       if (entry) {
-        void model.playMotion(entry.group, entry.index, { layer: "action" }).then((ok) => {
-          onMotionPhaseChangeRef.current?.(
-            ok ? `action:${entry.group}` : `action:failed(${entry.group})`,
-          );
-        });
+        const layer = entry.layer ?? "action";
+        void model
+          .playMotion(entry.group, entry.index, { layer, loop: entry.loop })
+          .then((duration) => {
+            onMotionPhaseChangeRef.current?.(
+              duration !== null ? `${layer}:${entry.group}` : `${layer}:failed(${entry.group})`,
+            );
+          });
+      } else if (motionName === "neutral") {
+        // neutral へ戻す = 保持ポーズを表情のものへ戻す。
+        // こうしないと「考える」のループや「説明」の最終フレームが残り続ける。
+        const held = cfg.resolveExpressionMotion?.(expressionName, formKey);
+        if (held) {
+          void model.playMotion(held.group, held.index, { layer: "foreground", loop: held.loop });
+        }
+        onMotionPhaseChangeRef.current?.("idle");
       } else {
         // このモデル・形態にはそのモーションが無い（例: 通常形態のあいさつ）
         onMotionPhaseChangeRef.current?.(`none:${motionName}`);
       }
-    } else if (motionChanged) {
-      // neutral に戻す → 単発レイヤーが空になり保持ポーズだけになる
-      onMotionPhaseChangeRef.current?.("idle");
     }
+
   }, [motion, expression, formKey, modelId, modelReady]);
 
   // ====== リップシンク（audioStream ごとに WebAudio グラフを作り直す） ======

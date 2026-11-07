@@ -93,3 +93,29 @@ export function mouthTarget(vowel: string | null, rest: MouthPoint = REST): Mout
   if (!vowel) return { ...rest };
   return VOWEL_TARGETS[vowel.toLowerCase()] ?? { ...rest };
 }
+
+/** 中立の口（モーションが持っている素の口）。再生が終わったらここへ戻す。 */
+export const NEUTRAL: MouthPoint = { form: 0, open: 0 };
+
+/**
+ * そのフレームで口が目指す点。
+ *
+ *   再生中 + タイムラインあり … その時刻の母音の点。区間の切れ目は rest（発話中の「間」の口）
+ *   再生中 + タイムライン無し … 音量だけで開閉、形は 0（モーションに任せる）
+ *   再生していない           … **中立(0,0)**。rest ではない
+ *
+ * 最後の分岐が 0.1.1 で直った点。再生が終わってもタイムラインが残っていると
+ * `vowelAt` が区間外として null を返し、rest（理研リグでは Form -1 の「－」の口）を
+ * 追い続けて口が平らな一文字に貼り付く。rest は「発話中の間」の形であって、
+ * 発話が終わったあとの形ではない。
+ */
+export function frameMouthTarget(
+  playing: boolean,
+  vowel: string | null,
+  amplitude: number,
+  opts: { hasTimeline: boolean; rest?: MouthPoint },
+): MouthPoint {
+  if (!playing) return { ...NEUTRAL };
+  if (opts.hasTimeline) return mouthTarget(vowel, opts.rest);
+  return { form: 0, open: amplitude };
+}

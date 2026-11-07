@@ -21,6 +21,12 @@ import { CubismMotion } from "@framework/motion/cubismmotion";
 import { CubismMotionManager } from "@framework/motion/cubismmotionmanager";
 import { CubismExpressionMotion } from "@framework/motion/cubismexpressionmotion";
 import { CubismExpressionMotionManager } from "@framework/motion/cubismexpressionmotionmanager";
+import {
+  advanceIdleBlend,
+  beginIdleBlend,
+  settledIdleBlend,
+  type IdleBlendState,
+} from "./idleBlend";
 
 /** ブレンドモード用シェーダの置き場所。Framework が実行時に fetch する（public/shaders/）。 */
 const SHADER_PATH = "/shaders/";
@@ -61,6 +67,10 @@ type MotionLike = {
   setLoop: (loop: boolean) => void;
   setLoopFadeIn: (loopFadeIn: boolean) => void;
   setEffectIds: (eyeBlinkIds: unknown[], lipSyncIds: unknown[]) => void;
+  /** 待機ループのクロスフェードに使う。重ねる側の寄与をこれで 0..1 する。 */
+  setWeight: (weight: number) => void;
+  /** モーションの実長（秒）。待機ループのブレンド時間を内容から決めるのに使う。 */
+  getLoopDuration: () => number;
 };
 
 type RendererLike = {
@@ -109,6 +119,12 @@ export type LoadOptions = {
   patchSettings?: (json: Record<string, unknown>) => Record<string, unknown>;
   /** まばたきを自前で駆動するか（EyeBlink グループが空のモデル向け） */
   manualBlink: boolean;
+  /**
+   * 「最後まで再生しきってから次へ」なモーション名（グループ名）の一覧。
+   * ベンダーがワンアクション（素のポーズ→動作→素のポーズ）として作ったもの専用で、
+   * 再生中の要求はキューに積まずその場で破棄する。
+   */
+  lockedActions?: readonly string[];
   log?: (msg: string) => void;
   warn?: (msg: string, ...rest: unknown[]) => void;
 };
@@ -164,7 +180,10 @@ export class CubismLive2DModel {
 
   // 3層それぞれ専用のマネージャ。ひとつに混ぜてはいけない
   private readonly foreground: MotionManagerLike = new CubismMotionManager();
-  private readonly idle: MotionManagerLike = new CubismMotionManager();
+  // 待機ループは2本を別マネージャで常時回す（0.1.1 でベンダー実装がこの形になった）。
+  // base は常に重み1、overlay を 0..1 で重ねる。止めないので位相が連続する。
+  private readonly idleBase: MotionManagerLike = new CubismMotionManager();
+  private readonly idleOverlay: MotionManagerLike = new CubismMotionManager();
   private readonly action: MotionManagerLike = new CubismMotionManager();
   private readonly expressions: ExpressionManagerLike = new CubismExpressionMotionManager();
 
@@ -173,13 +192,20 @@ export class CubismLive2DModel {
   private readonly expressionFiles = new Map<string, string>();
 
   private currentForeground: string | null = null;
-  private currentIdle: string | null = null;
   private currentAction: string | null = null;
+  private idleBaseMotion: MotionLike | null = null;
+  private idleOverlayMotion: MotionLike | null = null;
+  private idleKeys: { base: string; overlay: string } | null = null;
+  private idleBlend: IdleBlendState = settledIdleBlend(0);
+  // playIdle は非同期なので、開始前に来た setIdleMix を取りこぼさないよう覚えておく
+  // （読み込み中に形態が変わると待機ループの重みだけ古いままになる）
+  private pendingIdleMix: { target: number; duration: number } | null = null;
   private currentExpression: string | null = null;
 
   // まばたき。ベンダーがまばたきモーションを持たないモデル用に自前で駆動する
   // （riken_live2d_controller の eyeOpenness() と同じカーブ）
   private readonly manualBlink: boolean;
+  private readonly lockedActions: ReadonlySet<string>;
   private blinkClock = 0;
   private nextBlink = 1.5;
   private blinkInterval = 3.5;
@@ -211,6 +237,7 @@ export class CubismLive2DModel {
     this.settings = settings;
     this.baseUrl = baseUrl;
     this.manualBlink = opts.manualBlink;
+    this.lockedActions = new Set(opts.lockedActions ?? []);
     this.log = opts.log ?? (() => {});
     this.warn = opts.warn ?? (() => {});
   }
@@ -337,10 +364,21 @@ export class CubismLive2DModel {
   get playing(): { foreground: string | null; idle: string | null; action: string | null; expression: string | null } {
     return {
       foreground: this.currentForeground,
-      idle: this.currentIdle,
+      idle: this.idleKeys ? `${this.idleKeys.base}+${this.idleKeys.overlay}@${this.idleBlend.value.toFixed(2)}` : null,
       action: this.currentAction,
       expression: this.currentExpression,
     };
+  }
+
+  /**
+   * あいさつ／驚きは「最後まで再生して元のポーズへ戻る」ワンアクションなので、
+   * 終わるまで次のモーションを受け付けない（0.1.1 の isActionLocked と同じ規則）。
+   * 弾いた要求はキューに積まずその場で捨てる。うなずきは割り込み可。
+   */
+  get isActionLocked(): boolean {
+    const key = this.currentAction;
+    if (!key) return false;
+    return this.lockedActions.has(key.replace(/\[\d+\]$/, ""));
   }
 
   private findParamIndex(id: string): number {
@@ -382,57 +420,116 @@ export class CubismLive2DModel {
 
   /**
    * 前景（保持ポーズ）または単発アクションとしてモーションを再生する。
-   * 前景は stop-then-play で常に1本だけ。ループ指定したものだけ setLoop(true) にし、
-   * それ以外は最終フレームで止まる（= 保持ポーズ）。フェード時間はベンダーの値のまま。
+   *
+   * 前景の差し替えは **stopAllMotions() せず** Cubism 標準のフェードアウトに任せる
+   * （0.1.1 で既定がこちらに変わった。即時停止はポーズが一瞬素に戻って見える）。
+   * ループ指定したものだけ setLoop(true)、それ以外は最終フレームで止まる＝保持ポーズ。
+   * フェード時間はベンダーの値のまま一切上書きしない。
+   *
+   * 戻り値はモーションの実長（秒）。待機ループのブレンド時間を「ベンダーが
+   * そのモーションに持たせた長さ」に合わせるために呼び出し側へ返す。失敗時は null。
    */
   async playMotion(
     group: string,
     index: number,
     opts: { layer: MotionLayer; loop?: boolean } = { layer: "foreground" },
-  ): Promise<boolean> {
+  ): Promise<number | null> {
+    if (this.isActionLocked) {
+      this.log(`アクション実行中のため破棄: ${group}[${index}]`);
+      return null;
+    }
     const motion = await this.getMotion(group, index);
-    if (!motion) return false;
+    // 読み込み中にワンアクションが始まっていることがあるので再確認する
+    if (!motion || this.isActionLocked) return null;
     const loop = opts.loop ?? false;
     motion.setLoop(loop);
     // ループのたびにフェードインが再実行されるとパラメータが一瞬ベースラインへ落ちて
     // カクつくので切る（デモが待機ループで踏んだのと同じ問題）。
     if (loop) motion.setLoopFadeIn(false);
+    const duration = motion.getLoopDuration();
 
     if (opts.layer === "action") {
       this.action.stopAllMotions();
       this.action.startMotionPriority(motion, false, PRIORITY_FORCE);
       this.currentAction = `${group}[${index}]`;
-      this.log(`単発アクション: ${group}[${index}]`);
-      return true;
+      this.log(`単発アクション: ${group}[${index}] (${duration.toFixed(2)}s)`);
+      return duration;
     }
     // 新しい保持ポーズは進行中の単発アクションを打ち切る
     this.action.stopAllMotions();
     this.currentAction = null;
-    this.foreground.stopAllMotions();
     this.foreground.startMotionPriority(motion, false, PRIORITY_FORCE);
     this.currentForeground = `${group}[${index}]`;
-    this.log(`前景（保持ポーズ）: ${group}[${index}]${loop ? " ループ" : ""}`);
+    this.log(`前景（保持ポーズ）: ${group}[${index}]${loop ? " ループ" : ""} (${duration.toFixed(2)}s)`);
+    return duration;
+  }
+
+  /**
+   * 背景の待機ループ。ベンダーは 通常用 / 五感用 の2本を用意しており、0.1.1 からは
+   * **両方を同時に・止めずに**回して重みだけを動かす。base は常に重み1、overlay を
+   * 0..1 で重ねる。どちらも停止・再開しないので位相が跳ばない。
+   */
+  async playIdle(
+    base: { group: string; index?: number },
+    overlay: { group: string; index?: number },
+    mix: number,
+  ): Promise<boolean> {
+    const keys = { base: `${base.group}[${base.index ?? 0}]`, overlay: `${overlay.group}[${overlay.index ?? 0}]` };
+    if (this.idleKeys && this.idleKeys.base === keys.base && this.idleKeys.overlay === keys.overlay) {
+      // 既に同じ2本が回っている。重みだけ合わせる（位相は保つ）
+      this.idleBlend = settledIdleBlend(mix);
+      return true;
+    }
+    const [baseMotion, overlayMotion] = await Promise.all([
+      this.getMotion(base.group, base.index ?? 0),
+      this.getMotion(overlay.group, overlay.index ?? 0),
+    ]);
+    if (!baseMotion || !overlayMotion) {
+      this.warn(`待機ループが揃いません: ${keys.base} / ${keys.overlay}`);
+      return false;
+    }
+    for (const m of [baseMotion, overlayMotion]) {
+      m.setLoop(true);
+      m.setLoopFadeIn(false);
+    }
+    this.idleBlend = settledIdleBlend(mix);
+    baseMotion.setWeight(1);
+    overlayMotion.setWeight(mix);
+    this.idleBase.stopAllMotions();
+    this.idleOverlay.stopAllMotions();
+    this.idleBase.startMotionPriority(baseMotion, false, PRIORITY_FORCE);
+    this.idleOverlay.startMotionPriority(overlayMotion, false, PRIORITY_FORCE);
+    this.idleBaseMotion = baseMotion;
+    this.idleOverlayMotion = overlayMotion;
+    this.idleKeys = keys;
+    // 読み込み中に来ていた重み変更を反映する
+    const pending = this.pendingIdleMix;
+    this.pendingIdleMix = null;
+    if (pending) this.idleBlend = beginIdleBlend(this.idleBlend, pending.target, pending.duration);
+    this.log(`背景の待機ループ: ${keys.base} + ${keys.overlay}@${this.idleBlend.target}`);
     return true;
   }
 
-  /** 背景の待機ループ。前景の下で回り続ける（マネージャを分けているので混ざらない）。 */
-  async playIdle(group: string, index = 0): Promise<boolean> {
-    const key = `${group}[${index}]`;
-    if (this.currentIdle === key) return true;
-    const motion = await this.getMotion(group, index);
-    if (!motion) return false;
-    motion.setLoop(true);
-    motion.setLoopFadeIn(false);
-    this.idle.stopAllMotions();
-    this.idle.startMotionPriority(motion, false, PRIORITY_FORCE);
-    this.currentIdle = key;
-    this.log(`背景の待機ループ: ${key}`);
-    return true;
+  /**
+   * 待機ループの重みを動かす（形態の切り替え）。duration には「その形態遷移モーションの
+   * 実長」を渡す。固定のフェード時間を決め打ちせず、ベンダーが与えた長さに合わせるため。
+   */
+  setIdleMix(target: number, durationSeconds: number): void {
+    if (!this.idleKeys) {
+      this.pendingIdleMix = { target, duration: durationSeconds };
+      return;
+    }
+    this.idleBlend = beginIdleBlend(this.idleBlend, target, durationSeconds);
   }
 
   stopIdle(): void {
-    this.idle.stopAllMotions();
-    this.currentIdle = null;
+    this.idleBase.stopAllMotions();
+    this.idleOverlay.stopAllMotions();
+    this.idleBaseMotion = null;
+    this.idleOverlayMotion = null;
+    this.idleKeys = null;
+    this.idleBlend = settledIdleBlend(0);
+    this.pendingIdleMix = null;
   }
 
   /** 単発アクションが終わったか（終わったら保持ポーズへ戻す判断に使う）。 */
@@ -544,8 +641,15 @@ export class CubismLive2DModel {
     // ここから下は saveParameters() の後なので、保持ポーズを汚さない
     // 表情 (exp3) は独立レイヤー
     this.expressions.updateMotion(core, deltaSeconds);
-    // 背景の待機ループ
-    if (this.currentIdle) this.idle.updateMotion(core, deltaSeconds);
+    // 背景の待機ループ。base を重み1で先に、overlay をブレンド値で後に当てる。
+    // これで mix=0 なら base そのもの、mix=1 なら overlay、途中は連続的に混ざる。
+    if (this.idleBaseMotion && this.idleOverlayMotion) {
+      this.idleBlend = advanceIdleBlend(this.idleBlend, deltaSeconds);
+      this.idleBaseMotion.setWeight(1);
+      this.idleOverlayMotion.setWeight(this.idleBlend.value);
+      this.idleBase.updateMotion(core, deltaSeconds);
+      this.idleOverlay.updateMotion(core, deltaSeconds);
+    }
     // 単発アクション。終わったらその場で落として保持ポーズへ戻す
     if (this.currentAction) {
       this.action.updateMotion(core, deltaSeconds);
@@ -555,6 +659,11 @@ export class CubismLive2DModel {
     // まばたき。前景モーションが動いている間はモーション側に目を任せる
     // （Haru のモーションは目を動かすため。理研モデルはどのモーションも目に触れない）
     this.blinkClock += deltaSeconds;
+    if (foregroundUpdated) {
+      // 前景モーション（形態遷移・表情）が動いている間は瞬きを捨て、終わった直後にも
+      // いきなり瞬かないよう1間隔ぶん先へずらす（0.1.1 の遷移中ブリンク抑止と同じ）。
+      this.nextBlink = this.blinkClock + this.blinkInterval;
+    }
     if (this.manualBlink && !foregroundUpdated && this.eyeLIndex >= 0) {
       const open = this.eyeOpenness();
       core.setParameterValueByIndex(this.eyeLIndex, open);
@@ -661,7 +770,8 @@ export class CubismLive2DModel {
 
   release(): void {
     this.foreground.stopAllMotions();
-    this.idle.stopAllMotions();
+    this.idleBase.stopAllMotions();
+    this.idleOverlay.stopAllMotions();
     this.action.stopAllMotions();
     this.expressions.stopAllMotions();
     this.motionCache.clear();

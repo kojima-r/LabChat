@@ -56,8 +56,21 @@ export const AVATAR_EXPRESSIONS: LabeledKey<AvatarExpression>[] = [
 
 // ---- モデル定義 ----
 
-/** model3.json の Motions グループ名 + その中のインデックス。再生速度の既定値付き。 */
-export type FileMotionEntry = { group: string; index: number; speed?: number };
+/**
+ * model3.json の Motions グループ名 + その中のインデックス。
+ *
+ * `layer` と `loop` は「ベンダーがそのモーションをどう作ったか」を表す。
+ * riken-live2d-controller 0.1.1 の isOneShotAction / isLoopingPose に対応:
+ *   - action   … 素のポーズ→動作→素のポーズ の往復。重ねて再生し、終わったら落とす
+ *   - foreground … 最終フレームで止まる保持ポーズ（loop:true のものだけ回し続ける）
+ */
+export type FileMotionEntry = {
+  group: string;
+  index: number;
+  speed?: number;
+  layer?: "foreground" | "action";
+  loop?: boolean;
+};
 
 /** 形態（riken モデルの 通常/五感）。形態を持たないモデルでは undefined。 */
 export type AvatarFormDef = { key: string; ja: string; en: string };
@@ -88,8 +101,25 @@ export type ModelConfig = {
    * なるので、そういうモデルはここで上書きする。
    */
   lipSyncRest?: MouthPoint;
-  /** 背景で回し続ける待機ループ。持たないモデルは undefined */
-  resolveIdle?: (formKey: string) => FileMotionEntry | null;
+  /**
+   * 背景で回し続ける待機ループ。持たないモデルは undefined。
+   *
+   * ベンダーは 通常用 / 五感用 の2本を用意している。0.1.1 からは切り替えではなく
+   * **両方を常時・同位相で回し、overlay の重みだけを動かす**方式になった
+   * （止めて張り替えると位相が跳ぶため）。`mixForForm` がその重みを決める。
+   */
+  idle?: {
+    base: FileMotionEntry;
+    overlay: FileMotionEntry;
+    mixForForm: (formKey: string) => number;
+  };
+  /**
+   * 形態の切り替えに使う遷移モーション（0.1.1 のモデルで追加された `<from>_To_<to>`）。
+   * 無ければ行き先の形態モーションを直接再生する。
+   */
+  resolveFormTransition?: (fromKey: string, toKey: string) => FileMotionEntry | null;
+  /** 最後まで再生しきるまで次を受け付けないモーション名（ベンダーのワンアクション） */
+  lockedActions?: readonly string[];
   /** AvatarMotion → 単発アクションとして再生するモーション。無ければ null */
   resolveMotion: (motion: AvatarMotion, formKey: string) => FileMotionEntry | null;
   /** AvatarExpression → .exp3.json の Name。exp3 を持たないモデルは undefined */
@@ -146,37 +176,22 @@ const haruConfig: ModelConfig = {
   resolveExpression: (expression) => HARU_EXPRESSION_MAP[expression] ?? null,
 };
 
-// ---------- Live2D_0730（理研向けベンダーモデル） ----------
+// ---------- Live2D（理研向けベンダーモデル / 20261009 納品） ----------
 //
-// riken_live2d_controller のデモと同じベンダービルド。デモの知見をそのまま踏まえている:
-//   - .exp3.json を持たない。喜/怒/哀/楽は「形態ごとの全身モーション」として提供される
-//     → 表情は resolveExpressionMotion 経由でモーションとして再生する
-//   - あいさつ/驚き/説明/考える の4ポーズは「五感の5形態」にだけ存在し、通常(default)には無い
+// riken-live2d-controller 0.1.1 が対象にしているビルド。旧 Live2D_0730 からの違い:
+//   - `<from>_To_<to>` の **形態間遷移モーション30本**が追加された（6形態の順序対すべて）
+//   - 嗅覚(kyuukaku) にも surprise が入った（0730 には無く、ここで場合分けしていた）
+//   - model3.json から **Motions が丸ごと消えた**。モーションはファイル名で引く前提になり、
+//     ディレクトリも motions/ → motion/ に変わった
+//   - moc3 はバージョン5（0730 はバージョン6）。Core 6 はどちらも読める
+//
+// 0730 から引き継いでいるベンダーの癖:
+//   - .exp3.json を持たない。喜/怒/哀/楽は「形態ごとの全身モーション」
+//   - あいさつ/驚き/説明/考える の4ポーズは五感5形態にだけ存在し、通常(default)には無い
 //   - 喜怒哀楽の命名だけ非対称: 五感は `<form>_<emotion>`、通常は `default_face_<emotion>`
-//   - 嗅覚(kyuukaku) には surprise が無い
-//   - 待機ループは形態対応で2種（default_idle / senses_idle）
 //   - EyeBlink / LipSync グループが空 → まばたきとリップシンクはフロント側で駆動する
 
-const RIKEN_MOTION_DIR = "motions";
-
-/** ベンダーの model3.json は Motions を無名グループ1本にまとめ、しかもディレクトリ名が
- *  実体（motions/）と食い違う（motion/）。ファイル名をグループ名にした1件ずつのグループへ
- *  組み替えることで、インデックス計算ではなくベンダーのモーション名で指定できるようにする。 */
-function rikenMotionGroups(json: Record<string, unknown>): Record<string, { File: string }[]> {
-  const groups: Record<string, { File: string }[]> = {};
-  const refs = json?.FileReferences as { Motions?: Record<string, { File?: string }[]> } | undefined;
-  const defs = refs?.Motions ?? {};
-  for (const list of Object.values(defs)) {
-    for (const entry of list ?? []) {
-      // .trim() はベンダーのファイル名に紛れ込んだ先頭空白対策
-      const base = String(entry?.File ?? "").split("/").pop()?.trim() ?? "";
-      const key = base.replace(/\.motion3\.json$/, "");
-      if (!key) continue;
-      groups[key] = [{ ...entry, File: `${RIKEN_MOTION_DIR}/${base}` }];
-    }
-  }
-  return groups;
-}
+const RIKEN_MOTION_DIR = "motion";
 
 const RIKEN_FORMS: AvatarFormDef[] = [
   { key: "default", ja: "通常", en: "normal" },
@@ -188,15 +203,24 @@ const RIKEN_FORMS: AvatarFormDef[] = [
 ];
 
 const RIKEN_FORM_KEYS = new Set(RIKEN_FORMS.map((f) => f.key));
+const RIKEN_IDLE_DEFAULT = "default_idle";
+const RIKEN_IDLE_SENSES = "senses_idle";
+
+const RIKEN_EMOTIONS = ["ki", "do", "ai", "raku"] as const;
+const RIKEN_POSES = ["greeting", "surprise", "teach", "think"] as const;
+
+type RikenEmotion = (typeof RIKEN_EMOTIONS)[number];
+type RikenPose = (typeof RIKEN_POSES)[number];
 
 /** 喜怒哀楽のモーション名。通常形態だけ `_face_` が挟まるベンダーの非対称に対応。 */
-function rikenEmotionKey(formKey: string, emotion: "ki" | "do" | "ai" | "raku"): string {
+function rikenEmotionKey(formKey: string, emotion: RikenEmotion): string {
   return formKey === "default" ? `default_face_${emotion}` : `${formKey}_${emotion}`;
 }
 
-/** 形態と対になる待機ループ。 */
-function rikenIdleKey(formKey: string): string {
-  return formKey === "default" ? "default_idle" : "senses_idle";
+/** 五感形態にだけ存在するポーズ。通常形態では null（ベンダーが用意していない）。 */
+function rikenPoseKey(formKey: string, pose: RikenPose): string | null {
+  // 20261009 納品で嗅覚にも surprise が入ったので、ここでの例外は無くなった
+  return formKey === "default" ? null : `${formKey}_${pose}`;
 }
 
 /** 未知の形態キーが来たら初期形態へ寄せる。 */
@@ -204,71 +228,110 @@ function normalizeRikenForm(formKey: string): string {
   return RIKEN_FORM_KEYS.has(formKey) ? formKey : "shikaku";
 }
 
-/** 五感形態にだけ存在するポーズ。通常形態では null（ベンダーが用意していない）。 */
-function rikenPoseKey(formKey: string, pose: "greeting" | "surprise" | "teach" | "think"): string | null {
-  if (formKey === "default") return null;
-  // 嗅覚には surprise が無い
-  if (pose === "surprise" && formKey === "kyuukaku") return null;
-  return `${formKey}_${pose}`;
+/**
+ * このビルドが同梱するモーションファイル名を列挙する。
+ *
+ * 20261009 の model3.json は FileReferences.Motions を持たないので（Moc / Textures /
+ * DisplayInfo のみ）、ベンダーの命名規則から組み立ててインメモリで補う。
+ * 生成結果が motion/ の実ファイル83件と一致することは確認済み。
+ */
+function rikenMotionKeys(): string[] {
+  const keys = new Set<string>(["nod", RIKEN_IDLE_DEFAULT, RIKEN_IDLE_SENSES]);
+  for (const form of RIKEN_FORMS) {
+    keys.add(form.key); // その形態の素の立ち姿
+    for (const emotion of RIKEN_EMOTIONS) keys.add(rikenEmotionKey(form.key, emotion));
+    for (const pose of RIKEN_POSES) {
+      const key = rikenPoseKey(form.key, pose);
+      if (key) keys.add(key);
+    }
+    // 形態間遷移（行き先ごとに1本）
+    for (const to of RIKEN_FORMS) if (to.key !== form.key) keys.add(`${form.key}_To_${to.key}`);
+  }
+  return [...keys];
 }
+
+/** model3.json に Motions が無いので、ファイル名ひとつを1グループとして流し込む。 */
+function rikenMotionGroups(): Record<string, { File: string }[]> {
+  const groups: Record<string, { File: string }[]> = {};
+  for (const key of rikenMotionKeys()) {
+    groups[key] = [{ File: `${RIKEN_MOTION_DIR}/${key}.motion3.json` }];
+  }
+  return groups;
+}
+
+/** あいさつ／驚きは最後まで再生しきる（ベンダーのワンアクション）。うなずきは割り込み可。 */
+const RIKEN_LOCKED_ACTIONS: string[] = RIKEN_FORMS.filter((f) => f.key !== "default").flatMap((f) => [
+  `${f.key}_greeting`,
+  `${f.key}_surprise`,
+]);
 
 const rikenConfig: ModelConfig = {
   id: "riken",
-  ja: "Live2D_0730（理研モデル）",
-  en: "Live2D_0730 (RIKEN model)",
-  settingsUrl: "/assets/models/Live2D_0730/Live2D.model3.json",
+  ja: "Live2D（理研モデル 20261009）",
+  en: "Live2D (RIKEN model, 20261009)",
+  settingsUrl: "/assets/models/Live2D/Live2D.model3.json",
   patchSettings: (json) => ({
     ...json,
     FileReferences: {
       ...(json.FileReferences as Record<string, unknown>),
-      Motions: rikenMotionGroups(json),
+      Motions: rikenMotionGroups(),
     },
   }),
   view: { scale: 0.9, offsetX: 0, offsetY: 0 },
   forms: RIKEN_FORMS,
-  // 五感形態のうち、喜怒哀楽と4ポーズがすべて揃っているのは 視覚/聴覚/味覚/触覚。
-  // 会話アバターとして動作の語彙を一番広く使えるよう 視覚 を初期形態にする。
+  // 五感形態のうち、喜怒哀楽と4ポーズがすべて揃っているのは 視覚/聴覚/味覚/触覚/嗅覚。
+  // 会話アバターとして 視覚 を初期形態にする。
   defaultForm: "shikaku",
   // EyeBlink グループが空でベンダーもまばたきを付けていないため自前で駆動する
   manualBlink: true,
   // Haru 系のパラメータ名（ParamAngle*/ParamEyeBall*）を持たないので視線追従はしない
   mouseTracking: false,
-  // ベンダーは待機ループを形態対応で2本用意している。背景レイヤーで回し続ける。
-  resolveIdle: (formKey) => ({ group: rikenIdleKey(normalizeRikenForm(formKey)), index: 0 }),
+  lockedActions: RIKEN_LOCKED_ACTIONS,
+  // 待機ループ2本を常時回し、五感形態では senses 側の重みを1へ寄せる
+  idle: {
+    base: { group: RIKEN_IDLE_DEFAULT, index: 0 },
+    overlay: { group: RIKEN_IDLE_SENSES, index: 0 },
+    mixForForm: (formKey) => (normalizeRikenForm(formKey) === "default" ? 0 : 1),
+  },
+  resolveFormTransition: (fromKey, toKey) => {
+    const from = normalizeRikenForm(fromKey);
+    const to = normalizeRikenForm(toKey);
+    if (from === to) return null;
+    return { group: `${from}_To_${to}`, index: 0, layer: "foreground" };
+  },
   resolveMotion: (motion, formKey) => {
     const form = normalizeRikenForm(formKey);
-    const pose = (p: "greeting" | "surprise" | "teach" | "think") => {
+    const pose = (p: RikenPose, entry: Omit<FileMotionEntry, "group" | "index">) => {
       const key = rikenPoseKey(form, p);
-      return key ? { group: key, index: 0 } : null;
+      return key ? { group: key, index: 0, ...entry } : null;
     };
     switch (motion) {
       // 形態遷移モーション = その形態の素の立ち姿に戻る
-      case "neutral": return { group: form, index: 0 };
-      case "happy": return { group: rikenEmotionKey(form, "ki"), index: 0 };
-      case "sad": return { group: rikenEmotionKey(form, "ai"), index: 0 };
-      case "surprised": return pose("surprise");
-      case "thinking": return pose("think");
-      case "explaining": return pose("teach");
-      case "greeting": return pose("greeting");
-      case "nod": return { group: "nod", index: 0 };
+      case "neutral": return { group: form, index: 0, layer: "foreground" };
+      case "happy": return { group: rikenEmotionKey(form, "ki"), index: 0, layer: "foreground" };
+      case "sad": return { group: rikenEmotionKey(form, "ai"), index: 0, layer: "foreground" };
+      // あいさつ／驚き／うなずき はベンダーがワンアクションとして作っている
+      case "surprised": return pose("surprise", { layer: "action" });
+      case "greeting": return pose("greeting", { layer: "action" });
+      case "nod": return { group: "nod", index: 0, layer: "action" };
+      // 説明は1回再生して最終フレームで止める。0.1.1 で「ループさせると
+      // 指差しの 0→1 ランプが 0.63 秒ごとに戻ってカクつく」ためループをやめた。
+      case "explaining": return pose("teach", { layer: "foreground", loop: false });
+      // 考える は差し替えられるまで回し続ける保持ポーズ
+      case "thinking": return pose("think", { layer: "foreground", loop: true });
       default: return null;
     }
   },
   resolveExpressionMotion: (expression, formKey) => {
     const form = normalizeRikenForm(formKey);
     switch (expression) {
-      // 表情なし = その形態の素の立ち姿（形態遷移モーション）。
-      // 背景の待機ループは resolveIdle が別レイヤーで回し続ける。
-      case "neutral": return { group: form, index: 0 };
-      case "joy": return { group: rikenEmotionKey(form, "ki"), index: 0 };
-      case "anger": return { group: rikenEmotionKey(form, "do"), index: 0 };
-      case "sorrow": return { group: rikenEmotionKey(form, "ai"), index: 0 };
-      case "fun": return { group: rikenEmotionKey(form, "raku"), index: 0 };
-      case "surprised": {
-        const key = rikenPoseKey(form, "surprise");
-        return key ? { group: key, index: 0 } : null;
-      }
-      // 照れ / 困り はベンダーが用意していない
+      // 表情なし = その形態の素の立ち姿。背景の待機ループは別レイヤーで回り続ける。
+      case "neutral": return { group: form, index: 0, layer: "foreground" };
+      case "joy": return { group: rikenEmotionKey(form, "ki"), index: 0, layer: "foreground" };
+      case "anger": return { group: rikenEmotionKey(form, "do"), index: 0, layer: "foreground" };
+      case "sorrow": return { group: rikenEmotionKey(form, "ai"), index: 0, layer: "foreground" };
+      case "fun": return { group: rikenEmotionKey(form, "raku"), index: 0, layer: "foreground" };
+      // 照れ / 困り / 驚き はベンダーが「保持できる表情」として用意していない
       default: return null;
     }
   },

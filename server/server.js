@@ -514,7 +514,7 @@ app.post("/api/chat", async (req, res) => {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: "gpt-4.1-nano",
+          model: "gpt-5-nano",
           messages: convo,
           tools: [...todoTools, ...mcpTools, ...imageTools, ...avatarTools],
         }),
