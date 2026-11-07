@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import "./App.css";
 import TodoPanel from "./components/TodoPanel";
 import { decodeVowelTimelineHeader } from "./cubism/vowelMouth";
@@ -10,6 +10,7 @@ import {
   DEFAULT_MODEL_ID,
   defaultFormOf,
   getModelConfig,
+  viewsOf,
   type AvatarExpression,
   type AvatarMotion,
 } from "./components/live2dModels";
@@ -17,6 +18,141 @@ import {
 //import viteLogo from "/vite.svg";
 
 const disableLive2D=false
+
+/** 字幕オーバーレイの基本カラー。AI は薄いグレー地にこの色、ユーザーはこの色地に白文字。 */
+const SUBTITLE_COLOR = "#ED8F26";
+
+/** AI 側の地色。壁紙(bg01)がほぼ白なので、白だと沈む。薄いグレーで浮かせる。 */
+const SUBTITLE_BG = "#ececec";
+
+/**
+ * 背景と枠の不透明度。文字には掛けない（読みやすさを落とさないため）。
+ *
+ * 色を個別に rgba にするのではなく、背景・枠・しっぽを描いた1枚のレイヤーに
+ * まとめて opacity を掛けている。個別に半透明にすると、しっぽと吹き出し本体が
+ * 重なった部分だけ濃くなり、さらに「しっぽの塗りで下辺の枠線を隠す」細工が
+ * 効かなくなって付け根を線が横切ってしまう。
+ */
+const SUBTITLE_OPACITY = 0.8;
+
+/** 枠線の太さ。AI 側だけ太くして、薄い壁紙の上でも輪郭が立つようにする。 */
+const SUBTITLE_BORDER_WIDTH = { assistant: 4, user: 2 };
+
+/** 吹き出しの内側の余白（枠の内から文字まで）。 */
+const SUBTITLE_PADDING = { y: 10, x: 18 };
+
+/**
+ * 画像ウィンドウの表示パラメータの既定値。
+ * scale は基準サイズ（横 45vw / 縦 80vh）に対する倍率、offset は画面サイズに対する割合で
+ * 1.0 = 画面の半分ぶん動く。offsetY は上が正（アバターの上下と向きを揃える）。
+ */
+const DEFAULT_IMAGE_VIEW = { scale: 1, offsetX: 0, offsetY: 0 };
+
+/** 画像キャプションのタイトル文字サイズ(rem)の既定値。従来の 14px 相当。 */
+const DEFAULT_CAPTION_FONT_SIZE = 0.875;
+
+/**
+ * キャプション内の文字サイズの比率。スライダーの rem 値にこれを掛ける。
+ * 従来の px（タイトル14 / 掲載先・年12 / URL11）の比をそのまま保っている。
+ */
+const CAPTION_SCALE = { title: 1, ref: 12 / 14, url: 11 / 14 };
+
+/**
+ * 画面下部に縦積みするものの位置。下から パネルボタン → ロゴ → ユーザー字幕 の順。
+ * 重ならないよう「下のものの高さ + 隙間12px」を積み上げて決めている。
+ *   パネルボタン: 高さ約36px（文字14px + 上下padding6px + 枠1px）。中央寄せ
+ *   ロゴ: 左下・幅520px。原寸 2085x359 なので高さ約90px
+ * ロゴとパネルボタンは横方向に重なりうる（ロゴが画面幅の半分近くを占める）ので、
+ * 縦に逃がす必要がある。open はパネルを開いたとき（パネルが画面下半分を占める）。
+ * ロゴの幅を変えたら高さが変わるので、この値も計算し直すこと。
+ */
+const BOTTOM_STACK = {
+  panelButton: { open: "52vh", closed: 12 },
+  logo: { open: "calc(52vh + 48px)", closed: 60 },
+  userSubtitle: { open: "calc(52vh + 150px)", closed: 162 },
+};
+
+/** 字幕の最大行数。これを超えた分は末尾を省略する。 */
+const SUBTITLE_MAX_LINES = 5;
+
+/** 字幕1段ぶんの置き場所。上下どちらに出すかは top / bottom を足して決める。 */
+const subtitleLayerStyle: CSSProperties = {
+  position: "fixed",
+  left: "50%",
+  transform: "translateX(-50%)",
+  zIndex: 30,
+  width: "min(90vw, 1000px)",
+  pointerEvents: "none",
+  textAlign: "center",
+};
+
+/**
+ * 字幕の吹き出し。文字だけをここで持ち、背景・枠・しっぽは下の skin レイヤーが描く。
+ * padding は枠の太さぶん足して、枠の内から文字までの余白を話者間で揃える。
+ */
+const subtitleBlockStyle = (borderWidth: number): CSSProperties => ({
+  position: "relative", // skin（absolute）と しっぽ の基準
+  padding: `${SUBTITLE_PADDING.y + borderWidth}px ${SUBTITLE_PADDING.x + borderWidth}px`,
+  fontWeight: 600,
+  lineHeight: 1.4,
+  whiteSpace: "pre-wrap",
+});
+
+/**
+ * 背景・枠・しっぽを描くレイヤー。文字より下に敷き、これ全体を半透明にする。
+ * 配色と枠の太さは話者ごとに上書きする。
+ */
+const subtitleSkinStyle: CSSProperties = {
+  position: "absolute",
+  inset: 0,
+  borderRadius: 16,
+  opacity: SUBTITLE_OPACITY,
+  pointerEvents: "none",
+};
+
+// AI 側の吹き出しのしっぽ。中央より左の付け根から下へ降り、中央へ向かって曲がる。
+// 座標系は <svg> の viewBox（0 0 44 28）で、x=40 の先端が吹き出しの中央に来る。
+// しっぽは吹き出しの下辺に 3px 食い込ませて置く（SVG の y=3 が吹き出しの外周）。
+
+/** 塗り。y=0 まで伸ばして、付け根のところだけ吹き出しの下辺の線を隠す。 */
+const SUBTITLE_TAIL_FILL = "M2,0 C2,10 6,18 40,25 C22,16 20,8 20,0";
+
+/**
+ * 枠線。塗りと同じ曲線を y=5（= 枠の太さ 4px + 食い込み 1px。吹き出しの外周）で切った形。
+ * 枠の太さを変えたらこの切り位置も変わるので、de Casteljau で取り直すこと。
+ * 同じパスを clip-path で切る手もあるが、切った形をそのまま持つほうが確実。
+ * 値は塗りのベジェを de Casteljau で分割して求めたもの。
+ */
+/**
+ * しっぽの位置。吹き出しの**左端**からの距離(px)。
+ * アバターが画面左下にいるので、中央基準ではなく左端基準にして、
+ * 吹き出しの幅（min(90vw, 1000px)）が変わっても左寄りのままにする。
+ * 角丸(16px)とパディングを避けつつ先端がアバターに重なる値。
+ */
+const SUBTITLE_TAIL_LEFT = 56;
+
+const SUBTITLE_TAIL_STROKE =
+  "M2.49,5.00 C4.27,12.73 11.86,19.21 40.00,25.00 C25.74,17.87 21.52,11.37 20.39,5.00";
+
+/**
+ * 字幕の本文。行数の上限はここで掛ける。
+ * 吹き出し本体に overflow:hidden を付けると、はみ出して置いているしっぽ(<svg>)まで
+ * 切り落とされてしまうので、必ずこの内側の要素に閉じ込める。
+ */
+const subtitleTextStyle: CSSProperties = {
+  position: "relative", // 絶対配置の skin より上に出す
+  display: "-webkit-box",
+  WebkitBoxOrient: "vertical",
+  WebkitLineClamp: SUBTITLE_MAX_LINES,
+  overflow: "hidden",
+};
+
+/** 話者ラベル（AI / You）。 */
+const subtitleTagStyle: CSSProperties = {
+  opacity: 0.75,
+  fontSize: "0.85rem",
+  marginRight: 8,
+};
 
 // 起動の内訳を測るためのログ。時刻の起点は performance.now() の原点（ページ読み込み開始）で、
 // Live2DCanvas の [Live2D +Ns] と同じ物差しなので前後がそのまま繋がる。
@@ -106,7 +242,18 @@ function App() {
   const avatarModelConfig = getModelConfig(avatarModelId);
   const [avatarForm, setAvatarForm] = useState<string>(defaultFormOf(avatarModelConfig));
   // 画面への収め方（Cubism の投影行列に渡す）。モデルごとの既定値をパネルから微調整できる。
-  const [avatarView, setAvatarView] = useState(avatarModelConfig.view);
+  // 表示パラメータは「通常時」と「論文などの画像ウィンドウ表示時」で別に持つ。
+  // 画像は画面右側を占めるので、アバターの大きさ・左右・上下を出し分けたい。
+  const [avatarViews, setAvatarViews] = useState(() => viewsOf(avatarModelConfig));
+  // 画像ウィンドウの有無で参照する組を切り替える。
+  // デバッグパネルのスライダーも「いま効いている側」を直接いじるので、
+  // 画像表示時の値を詰めたいときは実際に画像を出した状態で動かす。
+  const avatarViewKey: keyof typeof avatarViews = displayedImage ? "withImage" : "normal";
+  const avatarView = avatarViews[avatarViewKey];
+  // 画像ウィンドウ自身の大きさ・左右・上下
+  const [imageView, setImageView] = useState(DEFAULT_IMAGE_VIEW);
+  // キャプション（タイトル・掲載先・URL）の文字サイズ。rem 指定で、内訳は CAPTION_SCALE 比
+  const [captionFontSize, setCaptionFontSize] = useState(DEFAULT_CAPTION_FONT_SIZE);
   const [panelVisible, setPanelVisible] = useState(true);
   const [ClientLive2D, setClientLive2D] = useState<any>(null);
   useEffect(() => {
@@ -208,7 +355,7 @@ function App() {
     const cfg = getModelConfig(avatarModelId);
     console.log(`[Avatar] model -> "${avatarModelId}" (${cfg.ja}) settings=${cfg.settingsUrl} form=${defaultFormOf(cfg) || "-"}`);
     setAvatarForm(defaultFormOf(cfg));
-    setAvatarView(cfg.view);
+    setAvatarViews(viewsOf(cfg));
   }, [avatarModelId]);
 
   // ---- アバター デバッグ操作 ----
@@ -935,88 +1082,125 @@ function App() {
     "";
   const latestAssistantSubtitle =
     latestAssistantIndex >= 0 ? messages[latestAssistantIndex].content : "";
-  // 新しい発話を下に表示する（partial があればユーザーが最新）
-  const userIsNewer = partial.trim()
-    ? true
-    : latestUserIndex > latestAssistantIndex;
-
   return (
     <>
-      {/* 字幕オーバーレイ */}
-      {subtitleEnabled && (latestUserSubtitle || latestAssistantSubtitle) && (
+      {/* 字幕オーバーレイ: AI は画面上部、ユーザーは画面下部に固定で出す */}
+      {subtitleEnabled && latestAssistantSubtitle && (
         <div
           style={{
-            position: "fixed",
-            bottom: panelVisible ? "calc(50vh + 16px)" : 60,
-            left: "50%",
-            transform: "translateX(-50%)",
-            zIndex: 30,
-            width: "min(90vw, 1000px)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            pointerEvents: "none",
-            textAlign: "center",
+            ...subtitleLayerStyle,
+            top: 24,
+          }}
+        >
+          <div
+            style={{
+              ...subtitleBlockStyle(SUBTITLE_BORDER_WIDTH.assistant),
+              fontSize: `${subtitleFontSize}rem`,
+              color: SUBTITLE_COLOR, // 文字は濃いまま（半透明は skin だけ）
+            }}
+          >
+            {/* 背景・枠・しっぽ。不透明のまま描いてから、まとめて半透明にする */}
+            <div
+              style={{
+                ...subtitleSkinStyle,
+                background: SUBTITLE_BG,
+                border: `${SUBTITLE_BORDER_WIDTH.assistant}px solid ${SUBTITLE_COLOR}`,
+                // しっぽまで含めた形に影を落とす（box-shadow は矩形にしか乗らない）。
+                // skin に掛けるので、文字から影が出ることもない。
+                filter: "drop-shadow(0 3px 8px rgba(0, 0, 0, 0.35))",
+              }}
+            >
+              {/* しっぽ。曲線なので CSS の三角では描けず SVG にしている */}
+              <svg
+                width={44}
+                height={28}
+                viewBox="0 0 44 28"
+                aria-hidden
+                style={{
+                  position: "absolute",
+                  // 枠線へ 1px 食い込ませ、しっぽの付け根で下辺の線を塗りで隠す
+                  top: `calc(100% - ${SUBTITLE_BORDER_WIDTH.assistant + 1}px)`,
+                  left: SUBTITLE_TAIL_LEFT,
+                }}
+              >
+                {/* 塗り: 上端を吹き出しの中まで伸ばして下辺の枠線を消す */}
+                <path d={SUBTITLE_TAIL_FILL} fill={SUBTITLE_BG} />
+                {/* 枠線: 吹き出しの外側ぶんだけ */}
+                <path
+                  d={SUBTITLE_TAIL_STROKE}
+                  fill="none"
+                  stroke={SUBTITLE_COLOR}
+                  strokeWidth={SUBTITLE_BORDER_WIDTH.assistant}
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <div style={subtitleTextStyle}>
+              <span style={subtitleTagStyle}>AI</span>
+              {latestAssistantSubtitle}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {subtitleEnabled && latestUserSubtitle && (
+        <div
+          style={{
+            ...subtitleLayerStyle,
+            bottom: panelVisible ? BOTTOM_STACK.userSubtitle.open : BOTTOM_STACK.userSubtitle.closed,
             transition: "bottom 0.4s ease",
           }}
         >
-          {(() => {
-            const assistantBlock = latestAssistantSubtitle ? (
-              <div
-                key="assistant"
-                style={{
-                  background: "rgba(0, 0, 0, 0.65)",
-                  color: "#ffe98a",
-                  padding: "10px 18px",
-                  borderRadius: 10,
-                  fontSize: `${subtitleFontSize}rem`,
-                  fontWeight: 600,
-                  lineHeight: 1.4,
-                  textShadow: "0 2px 4px rgba(0,0,0,0.8)",
-                  whiteSpace: "pre-wrap",
-                }}
-              >
-                <span style={{ opacity: 0.75, fontSize: "0.85rem", marginRight: 8 }}>AI</span>
-                {latestAssistantSubtitle}
-              </div>
-            ) : null;
-            const userBlock = latestUserSubtitle ? (
-              <div
-                key="user"
-                style={{
-                  background: "rgba(0, 0, 0, 0.65)",
-                  color: "#ffffff",
-                  padding: "10px 18px",
-                  borderRadius: 10,
-                  fontSize: `${subtitleFontSize}rem`,
-                  fontWeight: 600,
-                  lineHeight: 1.4,
-                  textShadow: "0 2px 4px rgba(0,0,0,0.8)",
-                  whiteSpace: "pre-wrap",
-                }}
-              >
-                <span style={{ opacity: 0.75, fontSize: "0.85rem", marginRight: 8 }}>You</span>
-                {latestUserSubtitle.replace(/\s*\(Current time:[^)]*\)\s*$/, "")}
-              </div>
-            ) : null;
-            return userIsNewer
-              ? [assistantBlock, userBlock]
-              : [userBlock, assistantBlock];
-          })()}
+          <div
+            style={{
+              ...subtitleBlockStyle(SUBTITLE_BORDER_WIDTH.user),
+              fontSize: `${subtitleFontSize}rem`,
+              color: "#ffffff", // 文字は濃いまま（半透明は skin だけ）
+            }}
+          >
+            {/* ユーザー側: 基本カラー地。しっぽは無いが、半透明の掛け方は AI 側と揃える */}
+            <div
+              style={{
+                ...subtitleSkinStyle,
+                background: SUBTITLE_COLOR,
+                border: `${SUBTITLE_BORDER_WIDTH.user}px solid ${SUBTITLE_COLOR}`,
+                boxShadow: "0 2px 10px rgba(0, 0, 0, 0.35)",
+              }}
+            />
+            <div style={subtitleTextStyle}>
+              <span style={subtitleTagStyle}>You</span>
+              {latestUserSubtitle.replace(/\s*\(Current time:[^)]*\)\s*$/, "")}
+            </div>
+          </div>
         </div>
       )}
 
       {/* Live2D + 背面画像 レイヤー */}
       <div style={{ position: "fixed", top: 0, left: 0, width: "100vw", height: "100vh", pointerEvents: "none", zIndex: 0 }}>
+        {/* 壁紙。このレイヤーの一番下（背面画像は zIndex 1、アバターは 2） */}
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 0,
+            backgroundImage: "url(/assets/bg01.png)",
+            // 縦長の画像なので、横長の画面では contain だと左右が余る。cover で埋める
+            backgroundSize: "cover",
+            backgroundPosition: "center",
+            backgroundRepeat: "no-repeat",
+          }}
+        />
         {/* 背面画像 */}
         {displayedImage && (
           <div style={{
             position: "absolute",
             top: "50%",
             right: "5%",
-            transform: "translateY(-50%)",
-            maxWidth: "45vw",
-            maxHeight: "80vh",
+            // translateY(-50%) で縦中央に置いたうえで、デバッグパネルの値ぶん動かす。
+            // offsetY は上が正なので符号を反転する。
+            transform: `translate(${imageView.offsetX * 50}vw, calc(-50% - ${imageView.offsetY * 50}vh))`,
+            maxWidth: `${45 * imageView.scale}vw`,
+            maxHeight: `${80 * imageView.scale}vh`,
             zIndex: 1,
           }}>
             {/* key を付けて画像ごとに <img> を作り直す（前の読み込み状態を持ち越さない） */}
@@ -1026,7 +1210,7 @@ function App() {
               alt={displayedImage.title}
               style={{
                 maxWidth: "100%",
-                maxHeight: "80vh",
+                maxHeight: `${80 * imageView.scale}vh`,
                 borderRadius: 12,
                 boxShadow: "0 4px 24px rgba(0,0,0,0.6)",
                 display: failedImages.has(displayedImage.filename) ? "none" : "block",
@@ -1056,7 +1240,14 @@ function App() {
                   borderRadius: 8,
                 }}
               >
-                <div style={{ color: "#fff", fontSize: 14, fontWeight: 600, lineHeight: 1.4 }}>
+                <div
+                  style={{
+                    color: "#fff",
+                    fontSize: `${captionFontSize * CAPTION_SCALE.title}rem`,
+                    fontWeight: 600,
+                    lineHeight: 1.4,
+                  }}
+                >
                   {displayedImage.title}
                 </div>
                 {displayedImage.ref && (
@@ -1067,7 +1258,7 @@ function App() {
                         borderRadius: 10,
                         background: "#1e88e5",
                         color: "#fff",
-                        fontSize: 12,
+                        fontSize: `${captionFontSize * CAPTION_SCALE.ref}rem`,
                         fontWeight: 600,
                         whiteSpace: "nowrap",
                       }}
@@ -1075,7 +1266,9 @@ function App() {
                       {displayedImage.ref}
                     </span>
                     {displayedImage.year != null && (
-                      <span style={{ color: "#cfe0f2", fontSize: 12 }}>{displayedImage.year}</span>
+                      <span style={{ color: "#cfe0f2", fontSize: `${captionFontSize * CAPTION_SCALE.ref}rem` }}>
+                        {displayedImage.year}
+                      </span>
                     )}
                   </div>
                 )}
@@ -1088,7 +1281,7 @@ function App() {
                       display: "block",
                       marginTop: 6,
                       color: "#9ec8f0",
-                      fontSize: 11,
+                      fontSize: `${captionFontSize * CAPTION_SCALE.url}rem`,
                       textDecoration: "underline",
                       wordBreak: "break-all",
                       pointerEvents: "auto",
@@ -1143,12 +1336,30 @@ function App() {
         </div>
       </div>
 
+      {/* ロゴ（画面右下）。パネルが開いたら字幕と同じように上へ逃がす */}
+      <img
+        src="/assets/logo.png"
+        alt=""
+        style={{
+          position: "fixed",
+          left: 16,
+          bottom: panelVisible ? BOTTOM_STACK.logo.open : BOTTOM_STACK.logo.closed,
+          zIndex: 10,
+          // 2085x359 のロゴ。幅520px なら高さは約90px（BOTTOM_STACK の計算もこれが前提）
+          width: 520,
+          height: "auto",
+          pointerEvents: "none",
+          // 壁紙(bg01)はほぼ白でロゴも濃色文字なので、影は付けずそのまま置く
+          transition: "bottom 0.4s ease",
+        }}
+      />
+
       {/* パネル表示/非表示トグルボタン */}
       <button
         onClick={() => setPanelVisible((v) => !v)}
         style={{
           position: "fixed",
-          bottom: panelVisible ? "52vh" : 12,
+          bottom: panelVisible ? BOTTOM_STACK.panelButton.open : BOTTOM_STACK.panelButton.closed,
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 20,
@@ -1360,12 +1571,125 @@ function App() {
             </button>
           </div>
 
-          {/* 表示位置・大きさ。Cubism の投影行列に渡すのでモデルごとに要調整 */}
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginBottom: 10, fontSize: 13 }}>
+          {/* 表示位置・大きさ。Cubism の投影行列に渡すのでモデルごとに要調整。
+              通常時と画像表示時の2組を並べて出し、どちらも個別に動かせるようにする
+              （片方を詰めるために実際にその状態を作らなくてよい）。
+              いま効いている側はバッジを基本カラーにして見分ける。 */}
+          {([
+            { viewKey: "normal", ja: "通常時", en: "Normal" },
+            { viewKey: "withImage", ja: "画像表示時", en: "With image" },
+          ] as const).map((row) => {
+            const active = avatarViewKey === row.viewKey;
+            const view = avatarViews[row.viewKey];
+            return (
+              <div
+                key={row.viewKey}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 16,
+                  marginBottom: 8,
+                  fontSize: 13,
+                  alignItems: "center",
+                  // 効いていない側は少し沈めて、どちらを見ているか迷わないようにする
+                  opacity: active ? 1 : 0.65,
+                }}
+              >
+                <span
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: 10,
+                    background: active ? SUBTITLE_COLOR : "#999",
+                    color: "#fff",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    minWidth: 78,
+                    textAlign: "center",
+                  }}
+                >
+                  {isEnglishConversation ? row.en : row.ja}
+                </span>
+                {([
+                  { key: "scale", label: isEnglishConversation ? "Size" : "大きさ", min: 0.2, max: 4, step: 0.05 },
+                  { key: "offsetX", label: isEnglishConversation ? "X" : "左右", min: -2, max: 2, step: 0.02 },
+                  { key: "offsetY", label: isEnglishConversation ? "Y" : "上下", min: -2, max: 2, step: 0.02 },
+                ] as const).map((c) => (
+                  <label key={c.key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span>{c.label}</span>
+                    <input
+                      type="range"
+                      min={c.min}
+                      max={c.max}
+                      step={c.step}
+                      value={view[c.key]}
+                      onChange={(e) =>
+                        setAvatarViews((v) => ({
+                          ...v,
+                          [row.viewKey]: { ...v[row.viewKey], [c.key]: parseFloat(e.target.value) },
+                        }))
+                      }
+                    />
+                    <strong style={{ minWidth: 42 }}>{view[c.key].toFixed(2)}</strong>
+                  </label>
+                ))}
+                <button
+                  onClick={() =>
+                    setAvatarViews((v) => ({
+                      ...v,
+                      [row.viewKey]: viewsOf(avatarModelConfig)[row.viewKey],
+                    }))
+                  }
+                >
+                  {isEnglishConversation ? "Reset" : "リセット"}
+                </button>
+                {/* 片方を詰めたらもう片方へ写せるようにしておく */}
+                <button
+                  onClick={() =>
+                    setAvatarViews((v) => ({
+                      ...v,
+                      [row.viewKey === "normal" ? "withImage" : "normal"]: { ...v[row.viewKey] },
+                    }))
+                  }
+                >
+                  {isEnglishConversation ? "Copy to other" : "もう一方へコピー"}
+                </button>
+              </div>
+            );
+          })}
+
+          {/* 画像ウィンドウ自身の大きさ・左右・上下。アバターとは別の対象なので行を分ける。
+              画像が出ていないときは効かないので薄く沈めておく。 */}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 16,
+              marginBottom: 8,
+              fontSize: 13,
+              alignItems: "center",
+              opacity: displayedImage ? 1 : 0.65,
+            }}
+          >
+            <span
+              style={{
+                padding: "2px 8px",
+                borderRadius: 10,
+                background: displayedImage ? SUBTITLE_COLOR : "#999",
+                color: "#fff",
+                fontSize: 12,
+                fontWeight: 600,
+                whiteSpace: "nowrap",
+                minWidth: 78,
+                textAlign: "center",
+              }}
+            >
+              {isEnglishConversation ? "Image" : "画像"}
+            </span>
             {([
-              { key: "scale", label: isEnglishConversation ? "Size" : "大きさ", min: 0.2, max: 4, step: 0.05 },
-              { key: "offsetX", label: isEnglishConversation ? "X" : "左右", min: -2, max: 2, step: 0.02 },
-              { key: "offsetY", label: isEnglishConversation ? "Y" : "上下", min: -2, max: 2, step: 0.02 },
+              { key: "scale", label: isEnglishConversation ? "Size" : "大きさ", min: 0.2, max: 3, step: 0.05 },
+              { key: "offsetX", label: isEnglishConversation ? "X" : "左右", min: -1, max: 1, step: 0.02 },
+              { key: "offsetY", label: isEnglishConversation ? "Y" : "上下", min: -1, max: 1, step: 0.02 },
             ] as const).map((c) => (
               <label key={c.key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <span>{c.label}</span>
@@ -1374,16 +1698,35 @@ function App() {
                   min={c.min}
                   max={c.max}
                   step={c.step}
-                  value={avatarView[c.key]}
+                  value={imageView[c.key]}
                   onChange={(e) =>
-                    setAvatarView((v) => ({ ...v, [c.key]: parseFloat(e.target.value) }))
+                    setImageView((v) => ({ ...v, [c.key]: parseFloat(e.target.value) }))
                   }
                 />
-                <strong style={{ minWidth: 42 }}>{avatarView[c.key].toFixed(2)}</strong>
+                <strong style={{ minWidth: 42 }}>{imageView[c.key].toFixed(2)}</strong>
               </label>
             ))}
-            <button onClick={() => setAvatarView(avatarModelConfig.view)}>
-              {isEnglishConversation ? "Reset view" : "表示リセット"}
+            {/* キャプション（タイトル・掲載先・URL）の文字サイズ。
+                スライダーはタイトルの rem を指定し、掲載先と URL は CAPTION_SCALE の比で従う。 */}
+            <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <span>{isEnglishConversation ? "Caption" : "キャプション文字"}</span>
+              <input
+                type="range"
+                min={0.6}
+                max={2.5}
+                step={0.05}
+                value={captionFontSize}
+                onChange={(e) => setCaptionFontSize(parseFloat(e.target.value))}
+              />
+              <strong style={{ minWidth: 52 }}>{captionFontSize.toFixed(2)}rem</strong>
+            </label>
+            <button
+              onClick={() => {
+                setImageView(DEFAULT_IMAGE_VIEW);
+                setCaptionFontSize(DEFAULT_CAPTION_FONT_SIZE);
+              }}
+            >
+              {isEnglishConversation ? "Reset" : "リセット"}
             </button>
           </div>
 

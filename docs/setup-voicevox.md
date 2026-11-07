@@ -100,6 +100,37 @@ python -m uvicorn tts_server:app --host 0.0.0.0 --port 5005
 
 > バックエンドの `PY_TTS_BASE` 環境変数（デフォルト `http://localhost:5005`）でこのサーバーの URL を参照しています。ポートを変更する場合はバックエンド側の設定も合わせてください。
 
+## ユーザー辞書（英語の固有名詞の読み）
+
+Open JTalk は知らない英単語を1文字ずつアルファベット読みします
+（`ReactionT5` → アアルイイエエシイティイアイオオエヌティイゴ）。
+`voicevox/user_dict.json` にカタカナ読みを書くと直ります。
+
+```json
+[
+  { "surface": "ReactionT5", "pronunciation": "リアクションティーファイブ" },
+  { "surface": "ICML", "pronunciation": "アイシーエムエル" },
+  { "surface": "QCQP", "pronunciation": "キューシーキューピー", "variants": false }
+]
+```
+
+| 項目 | 必須 | 既定 | 制約 |
+|---|---|---|---|
+| `surface` | ○ | — | 表記。英数字・空白・ハイフン可。**大文字小文字は区別される** |
+| `pronunciation` | ○ | — | **全角カタカナのみ**。ひらがな・ローマ字はエラー |
+| `accent_type` | | `0`（平板） | `0`〜モーラ数。外すとその語は登録されない |
+| `priority` | | `8` | `0`〜`10` |
+| `variants` | | `true` | 大文字版・小文字版も自動登録する。`ICML`/`icml` のような表記ゆれを吸収するため。英文中の別語と衝突しそうな短い語は `false` に |
+| `note` | | — | 人間向けのメモ。登録には使わない |
+
+編集したら `curl -s -X POST localhost:5005/user-dict/reload` で反映されます（再起動不要）。
+
+書き間違えた語は**その語だけ捨てられ**、サーバーは動き続けます。失敗は起動バナー・
+`/health` の `user_dict.failures`・reload のレスポンスに出ます。
+
+読みは合成だけでなく**リップシンクの口の形にも効きます**（母音タイムラインを同じ
+`create_audio_query` から作っているため）。
+
 ## API エンドポイント
 
 ### ヘルスチェック
@@ -111,11 +142,29 @@ GET /health
 レスポンス:
 
 ```json
-{"ok": true, "mode": "AUTO", "vvm": "./model.vvm", "features": ["vowel-timeline"]}
+{
+  "ok": true, "mode": "AUTO", "vvm": "./model.vvm",
+  "features": ["vowel-timeline"],
+  "user_dict": {"path": "user_dict.json", "registered": 54, "failures": []}
+}
 ```
 
 `features` に `vowel-timeline` が無ければ、母音タイムラインに未対応の**古いプロセス**が
 応答しています（合成せずに確認できるので、まずここを見てください）。
+`user_dict` はユーザー辞書の登録語数と、登録できなかった語の一覧です。
+
+### ユーザー辞書の再読み込み
+
+```
+POST /user-dict/reload
+```
+
+`voicevox/user_dict.json` を読み直して適用します。**サーバーの再起動は不要**です。
+レスポンスは `/health` の `user_dict` と同じ形です。
+
+```sh
+curl -s -X POST localhost:5005/user-dict/reload
+```
 
 ### 音声合成（ストリーミング）
 
@@ -202,3 +251,5 @@ curl -s localhost:5005/audio-query-timeline \
 | `/audio-query-timeline` が 500 を返す | 応答 JSON の `traceback` に原因が入っています。`voicevox_core` はバージョンによって `pause_mora` を dict で返す等の非一貫があるため、フィールドの読み方を `_field()` で吸収しています |
 | 再起動したのに古いままと言われる | uvicorn がポートを取れず `Address already in use` で終了し、古いプロセスが応答し続けています。`ss -lptn 'sport = :5005'` で掴んでいる PID を確認して終了させてください。正常起動時は `[tts_server] 起動完了 features=vowel-timeline` のバナーが出ます |
 | MP3 出力が途切れる | ffmpeg のバージョンを確認。`libmp3lame` コーデックが必要 |
+| 英単語が1文字ずつ読まれる | `user_dict.json` に読みを追加して `POST /user-dict/reload`。既に書いてあるのに直らない場合は `/health` の `user_dict.registered` が増えているか、`failures` に理由が出ていないかを確認してください |
+| 辞書に書いたのに一部の表記だけ読まれない | `surface` は大文字小文字を区別します。`variants` を `false` にしていると書いたとおりの表記しか当たりません |

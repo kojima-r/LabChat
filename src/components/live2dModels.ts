@@ -88,6 +88,12 @@ export type ModelConfig = {
   patchSettings?: (json: Record<string, unknown>) => Record<string, unknown>;
   /** 画面への収め方。scale は「キャンバスに収まる大きさ」を 1 とした倍率、offset は NDC。 */
   view: ViewTransform;
+  /**
+   * 論文などの画像ウィンドウを出している間の収め方。
+   * 画像が画面右側を占めるので、アバターを小さくしたり左へ寄せたりしたいときに使う。
+   * 省略すると view と同じ（＝画像の有無で変えない）。
+   */
+  viewWithImage?: ViewTransform;
   /** 形態を持つモデルのみ */
   forms?: AvatarFormDef[];
   defaultForm?: string;
@@ -164,6 +170,8 @@ const haruConfig: ModelConfig = {
   en: "Haru (official sample)",
   settingsUrl: "/assets/models/Haru/Haru.model3.json",
   view: { scale: 0.9, offsetX: 0, offsetY: 0 },
+  // 画像表示中の値。まずは通常時と同じにしてあるので、デバッグパネルで詰めてここに書き戻す
+  viewWithImage: { scale: 0.9, offsetX: 0, offsetY: 0 },
   // まばたきは自前（Framework の CubismEyeBlink は使わず、デモと同じカーブで駆動する）。
   // 前景モーション再生中は抑止するので、目を動かす Avatar モーションとは喧嘩しない。
   manualBlink: true,
@@ -278,6 +286,8 @@ const rikenConfig: ModelConfig = {
     },
   }),
   view: { scale: 0.9, offsetX: 0, offsetY: 0 },
+  // 画像表示中の値。まずは通常時と同じにしてあるので、デバッグパネルで詰めてここに書き戻す
+  viewWithImage: { scale: 0.9, offsetX: 0, offsetY: 0 },
   forms: RIKEN_FORMS,
   // 五感形態のうち、喜怒哀楽と4ポーズがすべて揃っているのは 視覚/聴覚/味覚/触覚/嗅覚。
   // 会話アバターとして 視覚 を初期形態にする。
@@ -345,6 +355,11 @@ export const DEFAULT_MODEL_ID = haruConfig.id;
 
 export function getModelConfig(id: string | null | undefined): ModelConfig {
   return AVATAR_MODELS.find((m) => m.id === id) ?? haruConfig;
+}
+
+/** 画像の有無に応じた表示パラメータの初期値。viewWithImage が無ければ view と同じ。 */
+export function viewsOf(config: ModelConfig): { normal: ViewTransform; withImage: ViewTransform } {
+  return { normal: config.view, withImage: config.viewWithImage ?? config.view };
 }
 
 /** そのモデルの初期形態。形態を持たないモデルは空文字。 */

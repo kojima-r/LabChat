@@ -11,8 +11,8 @@ from typing import Optional, Iterator
 from fastapi import FastAPI, Body
 from fastapi.responses import StreamingResponse, JSONResponse
 
-from voicevox_core import AccelerationMode
-from voicevox_core.blocking import Onnxruntime, OpenJtalk, Synthesizer, VoiceModelFile
+from voicevox_core import AccelerationMode, UserDictWord
+from voicevox_core.blocking import Onnxruntime, OpenJtalk, Synthesizer, UserDict, VoiceModelFile
 
 import subprocess
 
@@ -39,13 +39,112 @@ ONNXRUNTIME_PATH = os.environ.get(
     f"./voicevox_core/example/python/onnxruntime/lib/{Onnxruntime.LIB_VERSIONED_FILENAME}",
 )
 MODE = os.environ.get("VOICEVOX_MODE", "AUTO")  # AUTO / CPU / GPU
+USER_DICT_PATH = Path(os.environ.get("VOICEVOX_USER_DICT", "./user_dict.json"))
+
+
+# ---- ユーザー辞書 ----
+#
+# Open JTalk は知らない英単語を1文字ずつアルファベット読みする
+# （ReactionT5 → アアルイイエエシイティイアイオオエヌティイゴ）。
+# 固有名詞はここでカタカナ読みを与える。
+#
+# voicevox_core 0.16.4 の実測で分かっている制約:
+#   - surface は **大文字小文字を区別する**（ReactionT5 は効くが reactiont5 は効かない）
+#     → variants で大文字版・小文字版も自動登録して吸収する
+#   - pronunciation は **全角カタカナのみ**。ひらがな・ローマ字は InvalidWordError
+#   - accent_type は 0〜モーラ数。外れると登録が例外になるので既定は 0（平板）
+#   - priority は 0〜10
+#   - add_word しただけでは反映されない。**use_user_dict を呼び直す**必要がある
+#   - 別の UserDict を渡すと置き換わる（累積しない）
+#   - Synthesizer を作ったあとでも適用できる → 再起動なしで差し替えられる
+
+DEFAULT_ACCENT_TYPE = 0
+DEFAULT_PRIORITY = 8
+
+
+def _case_variants(surface: str) -> list[str]:
+    """surface と、その大文字版・小文字版。重複は除く（順序は維持）。"""
+    out = []
+    for v in (surface, surface.upper(), surface.lower()):
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def load_user_dict(path: Path):
+    """
+    user_dict.json から UserDict を組み立てる。
+
+    1語の誤記で辞書全体が無効になるのが一番困るので、失敗した語は捨てて続行し、
+    理由を呼び出し元へ返す（/user-dict/reload のレスポンスと起動ログに出す）。
+    戻り値: (UserDict, 登録した表層のリスト, 失敗のリスト)
+    """
+    user_dict = UserDict()
+    registered: list[str] = []
+    failures: list[dict] = []
+
+    if not path.exists():
+        return user_dict, registered, [{"surface": None, "error": f"{path} がありません"}]
+
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return user_dict, registered, [{"surface": None, "error": f"{path} を読めません: {e}"}]
+    if not isinstance(entries, list):
+        return user_dict, registered, [{"surface": None, "error": f"{path} は配列である必要があります"}]
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            failures.append({"surface": None, "error": f"配列の要素が辞書ではありません: {entry!r}"})
+            continue
+        surface = entry.get("surface")
+        pronunciation = entry.get("pronunciation")
+        # 先頭のフォーマット説明ブロックなど、surface を持たないものは黙って飛ばす
+        if surface is None and pronunciation is None:
+            continue
+        if not surface or not pronunciation:
+            failures.append({"surface": surface, "error": "surface と pronunciation は必須です"})
+            continue
+
+        accent_type = entry.get("accent_type", DEFAULT_ACCENT_TYPE)
+        priority = entry.get("priority", DEFAULT_PRIORITY)
+        surfaces = _case_variants(surface) if entry.get("variants", True) else [surface]
+
+        for s in surfaces:
+            try:
+                user_dict.add_word(
+                    UserDictWord(
+                        surface=s,
+                        pronunciation=pronunciation,
+                        accent_type=accent_type,
+                        word_type="PROPER_NOUN",
+                        priority=priority,
+                    )
+                )
+                registered.append(s)
+            except Exception as e:
+                failures.append({"surface": s, "error": f"{type(e).__name__}: {e}"})
+
+    return user_dict, registered, failures
+
+
+def apply_user_dict():
+    """辞書を読み直して Open JTalk に適用する。戻り値はそのまま API レスポンスに使う。"""
+    global user_dict
+    user_dict, registered, failures = load_user_dict(USER_DICT_PATH)
+    # add_word しただけでは効かない。ここで初めて反映される
+    open_jtalk.use_user_dict(user_dict)
+    return {"path": str(USER_DICT_PATH), "registered": len(registered), "failures": failures}
 
 
 # ---- 初期化（起動時にロードして高速化） ----
 onnxruntime = Onnxruntime.load_once(filename=ONNXRUNTIME_PATH)
+# use_user_dict を後から呼べるよう、OpenJtalk は変数に持っておく
+# （Synthesizer の引数に直書きすると Python 側に参照が残らない）
+open_jtalk = OpenJtalk(DICT_DIR)
 synthesizer = Synthesizer(
     onnxruntime,
-    OpenJtalk(DICT_DIR),
+    open_jtalk,
     acceleration_mode=MODE,
     cpu_num_threads=max(multiprocessing.cpu_count(), 2),
 )
@@ -53,10 +152,16 @@ synthesizer = Synthesizer(
 with VoiceModelFile.open(VVM_PATH) as model:
     synthesizer.load_voice_model(model)
 
+user_dict = UserDict()
+user_dict_status = apply_user_dict()
+
 log("=" * 60)
 log(f"起動完了  features={SERVER_FEATURES}  mode={MODE}")
 log(f"  vvm  : {VVM_PATH}")
 log(f"  dict : {DICT_DIR}")
+log(f"  辞書 : {USER_DICT_PATH} 登録 {user_dict_status['registered']} 語")
+for f in user_dict_status["failures"]:
+    log(f"  辞書! 登録できませんでした: {f['surface']} … {f['error']}")
 log("  このバナーが出ていないプロセスが :5005 を掴んでいる場合は古いプロセスです。")
 log("  確認: ss -lptn 'sport = :5005'  /  curl -s localhost:5005/health")
 log("=" * 60)
@@ -69,7 +174,21 @@ def health():
         "vvm": str(VVM_PATH),
         # これが無ければ古いプロセス。curl localhost:5005/health で確認できる
         "features": [SERVER_FEATURES],
+        # 「辞書を足したのに読みが変わらない」が、古いプロセスなのか語の書き間違いなのかを
+        # 切り分けられるように、登録語数と失敗を出す
+        "user_dict": user_dict_status,
     }
+
+
+@app.post("/user-dict/reload")
+def user_dict_reload():
+    """user_dict.json を読み直して適用する（サーバの再起動は不要）。"""
+    global user_dict_status
+    user_dict_status = apply_user_dict()
+    log(f"ユーザー辞書を再読み込み: 登録 {user_dict_status['registered']} 語")
+    for f in user_dict_status["failures"]:
+        log(f"  辞書! 登録できませんでした: {f['surface']} … {f['error']}")
+    return user_dict_status
 
 import subprocess
 import threading

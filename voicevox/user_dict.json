@@ -1,0 +1,40 @@
+[
+  {
+    "_comment": "VOICEVOX ユーザー辞書の語彙。英語の固有名詞をアルファベット読みさせないために使う。",
+    "_format": {
+      "surface": "必須。表記。英数字・空白・ハイフン可。大文字小文字は区別される（下の variants で吸収する）",
+      "pronunciation": "必須。全角カタカナのみ。ひらがな・ローマ字は登録時に弾かれる",
+      "accent_type": "省略可（既定 0 = 平板）。0〜モーラ数。外すと登録に失敗するので、まず 0 で入れて気になる語だけ直す",
+      "priority": "省略可（既定 8）。0〜10",
+      "variants": "省略可（既定 true）。surface の大文字版・小文字版も自動登録する。英文中の別語と衝突しそうな短い語は false にする",
+      "note": "省略可。人間向けのメモ。登録には使わない"
+    }
+  },
+
+  { "surface": "LabChat", "pronunciation": "ラボチャット", "note": "このアプリ" },
+
+  { "surface": "ReactionT5", "pronunciation": "リアクションティーファイブ", "note": "論文 paper-reaction-t5" },
+  { "surface": "SupGCL", "pronunciation": "サップジーシーエル", "note": "論文 paper-supgcl" },
+
+  { "surface": "NeurIPS", "pronunciation": "ニューリップス", "note": "会議" },
+  { "surface": "ICML", "pronunciation": "アイシーエムエル", "note": "会議" },
+  { "surface": "IJCAI", "pronunciation": "アイジェイカイ", "note": "会議" },
+  { "surface": "arXiv", "pronunciation": "アーカイブ", "note": "プレプリントサーバ" },
+  { "surface": "Journal of Cheminformatics", "pronunciation": "ジャーナルオブケモインフォマティクス", "note": "雑誌" },
+
+  { "surface": "Transformer", "pronunciation": "トランスフォーマー" },
+  { "surface": "Open Reaction Database", "pronunciation": "オープンリアクションデータベース"},
+  { "surface": "Graph Contrastive Learning", "pronunciation": "グラフコントラスティブラーニング" },
+  { "surface": "Gene Regulatory Network", "pronunciation": "ジーンレギュラトリーネットワーク" },
+  { "surface": "Input-Output", "pronunciation": "インプットアウトプット" },
+  { "surface": "Stable", "pronunciation": "ステーブル" },
+  { "surface": "Hamilton-Jacobi", "pronunciation": "ハミルトンヤコビ" },
+  { "surface": "QCQP", "pronunciation": "キューシーキューピー", "variants": false },
+
+  { "surface": "RIKEN", "pronunciation": "リケン", "note": "理化学研究所" },
+  { "surface": "Live2D", "pronunciation": "ライブツーディー" },
+  { "surface": "VOICEVOX", "pronunciation": "ボイスボックス" },
+  { "surface": "Cubism", "pronunciation": "キュビズム" },
+  { "surface": "Crossref", "pronunciation": "クロスレフ" },
+  { "surface": "OpenAI", "pronunciation": "オープンエーアイ" }
+]

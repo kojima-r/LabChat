@@ -126,8 +126,8 @@ function runShowImage(args) {
  * 検索キーワードを manifest の論文（paper-*）に突き合わせる。
  *
  * モデルが優先順位を守らず search_articles を呼んでしまった場合の保険。
- * 手元の論文が当たっていれば、外部検索結果より前に候補として差し込み、
- * show_image で紹介し直すよう促す（gpt-4.1-nano はプロンプトだけだと揺れる）。
+ * 手元の論文が当たっていれば外部検索をやめ、1件目をその場で画面に出す
+ * （プロンプトとツール説明だけでは優先順位が守られないことがあるため）。
  * 突き合わせは書誌フィールドのみ。description は長く一般語が多いので使わない
  * （「深層学習」程度の語で全件マッチしてしまう）。
  */
@@ -196,6 +196,43 @@ const imageTools = [
     },
   },
 ];
+
+const CHAT_MODEL = "gpt-5-nano";
+
+/** ツール呼び出しの往復上限。これを使い切ったらツール無しで最終応答を取りに行く。 */
+const MAX_TOOL_ROUNDS = 5;
+
+/**
+ * Chat Completions を1回叩く。
+ * tools を渡さないときは tool_choice:"none" になり、必ずテキストが返る。
+ */
+async function callChatModel(messages, tools) {
+  const body = { model: CHAT_MODEL, messages };
+  if (tools) {
+    body.tools = tools;
+    // set_avatar_motion と set_avatar_expression を1回の応答でまとめて出させる。
+    // 直列に出されると往復回数をそれだけで2つ消費してしまう。
+    body.parallel_tool_calls = true;
+  } else {
+    body.tool_choice = "none";
+  }
+  const r = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  const raw = await r.text();
+  if (!r.ok) {
+    // 呼び出し元が従来どおり生のレスポンスをそのまま返せるように持たせておく
+    const err = new Error(`OpenAI API error: ${r.status}`);
+    err.raw = raw;
+    throw err;
+  }
+  return JSON.parse(raw);
+}
 
 // ---- アバター動作・表情ツール ----
 // この2つの語彙は src/components/live2dModels.ts の AvatarMotion / AvatarExpression と
@@ -477,6 +514,10 @@ app.post("/api/chat", async (req, res) => {
       role: "system",
       content: useEnglish
         ? "You are a voice assistant that speaks naturally and concisely in English. If necessary, you can call tools (todo_*) in response to user requests."
+          + " Your reply is spoken aloud and shown as a subtitle, so write it the way you would SAY it, in a conversational tone:"
+          + " short turns of a few sentences, plain spoken language, contractions, and a natural follow-up or question when it fits."
+          + " Never use markdown, bullet lists, numbered lists, headings, code blocks or emoji — they cannot be read aloud."
+          + " If an answer would be long, give the gist in a sentence or two and offer to go deeper."
           + " IMPORTANT: the paper-* entries in the image list below are this lab's OWN papers."
           + " When the user asks about this lab's research, papers, or achievements, introduce them with show_image FIRST — do not call search_articles."
           + " Use search_articles only when nothing in the list matches, or when the user explicitly asks for other people's / external literature."
@@ -484,9 +525,14 @@ app.post("/api/chat", async (req, res) => {
           + " Use tools to list/complete/delete/change due dates."
           + " When the user asks to show an image, photo, chart, or diagram, call show_image with the appropriate id. Then explain the image using the returned description."
           + "\nAvailable images:\n" + imageListText
-          + "\nIMPORTANT: Always call set_avatar_motion to match the conversation mood. Examples: greeting→greeting, explaining→explaining, happy topic→happy, sad topic→sad, surprised→surprised, agreeing→nod, thinking→thinking."
-          + "\nIMPORTANT: Also always call set_avatar_expression for the facial expression, which is a separate layer that is held while you speak. Examples: joy→joy, anger→anger, sorrow→sorrow, fun→fun, surprise→surprised, embarrassed→shy, troubled→troubled, otherwise→neutral."
+          + "\nIMPORTANT: Set the avatar exactly ONCE per reply, by calling set_avatar_motion and set_avatar_expression TOGETHER in the SAME message (both tool calls at once, not one after the other). Do not call them again after a tool result comes back."
+          + "\n  set_avatar_motion matches the conversation mood: greeting→greeting, explaining→explaining, happy topic→happy, sad topic→sad, surprised→surprised, agreeing→nod, thinking→thinking."
+          + "\n  set_avatar_expression is the facial expression, a separate layer held while you speak: joy→joy, anger→anger, sorrow→sorrow, fun→fun, surprise→surprised, embarrassed→shy, troubled→troubled, otherwise→neutral."
         : "あなたは日本語で自然に短めに話す音声アシスタントです。ユーザーの依頼に応じて必要ならツール(todo_*)を呼び出す。"
+          + " 返答は音声で読み上げられ、字幕としても表示される。書き言葉ではなく、実際に声に出して話すとおりの会話調で書くこと:"
+          + "敬体（です・ます）で、1回の発話は数文程度に収め、相づちや聞き返し、「〜ですね」「〜しましょうか」のような自然な話し言葉を使う。"
+          + "箇条書き・番号付きリスト・見出し・Markdown記法・コードブロック・絵文字は読み上げられないので絶対に使わない。"
+          + "長くなる話は要点を一言でまとめて、「詳しく話しましょうか？」のように続きを促す。"
           + " 重要: 下の画像一覧のうち paper-* は当研究室自身の論文である。"
           + "研究内容・論文・業績について聞かれたら、まず show_image で該当論文を表示して紹介する（search_articles は呼ばない）。"
           + "一覧に該当がない場合、またはユーザーが明示的に他者・外部の文献を探すよう求めた場合にのみ search_articles を使う。"
@@ -494,8 +540,11 @@ app.post("/api/chat", async (req, res) => {
           + " 一覧/完了/削除/期限変更はツールを使う。"
           + " ユーザーが画像・写真・グラフ・図の表示を求めたら show_image を呼び出し、返された description をもとに説明する。"
           + "\n利用可能な画像:\n" + imageListText
-          + "\n重要: 毎回必ず set_avatar_motion を呼び出して、会話の雰囲気に合った動作を設定すること。例: 挨拶→greeting、説明→explaining、楽しい→happy、悲しい→sad、驚き→surprised、同意→nod、考え中→thinking。"
-          + "\n重要: 併せて毎回必ず set_avatar_expression を呼び出して顔の表情を設定すること。表情は動作とは別のレイヤーで、話している間ずっと保持される。例: 喜び→joy、怒り→anger、哀しみ→sorrow、楽しい→fun、驚き→surprised、照れ→shy、困り→troubled、それ以外→neutral。",
+          + "\n重要: アバターの設定は1回の返答につき1度だけ。set_avatar_motion と set_avatar_expression を"
+          + "**同じメッセージ内で同時に**呼ぶこと（2つのツール呼び出しを一度に出す。順番に1つずつ呼ばない）。"
+          + "ツールの結果が返ってきたあとに呼び直さないこと。"
+          + "\n  set_avatar_motion は会話の雰囲気に合った動作。例: 挨拶→greeting、説明→explaining、楽しい→happy、悲しい→sad、驚き→surprised、同意→nod、考え中→thinking。"
+          + "\n  set_avatar_expression は顔の表情。動作とは別のレイヤーで、話している間ずっと保持される。例: 喜び→joy、怒り→anger、哀しみ→sorrow、楽しい→fun、驚き→surprised、照れ→shy、困り→troubled、それ以外→neutral。",
     };
 
     let convo = [system, ...(messages ?? [])];
@@ -506,34 +555,27 @@ app.post("/api/chat", async (req, res) => {
     let avatarMotion = null; // set_avatar_motion が呼ばれた場合の動作
     let avatarExpression = null; // set_avatar_expression が呼ばれた場合の表情
 
-    for (let i = 0; i < 5; i++) {
-      const r = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "gpt-5-nano",
-          messages: convo,
-          tools: [...todoTools, ...mcpTools, ...imageTools, ...avatarTools],
-        }),
-      });
+    const tools = [...todoTools, ...mcpTools, ...imageTools, ...avatarTools];
 
-      const raw = await r.text();
-      if (!r.ok) return res.status(500).json({ error: raw });
-
-      const data = JSON.parse(raw);
+    for (let i = 0; i < MAX_TOOL_ROUNDS; i++) {
+      const data = await callChatModel(convo, tools);
       const msg = data.choices?.[0]?.message;
 
       // no tool calls => final
       if (!msg?.tool_calls || msg.tool_calls.length === 0) {
+        console.log(`[chat] 完了（ツール実行 ${i} 周）`);
         const result = { reply: msg?.content ?? "" };
         if (shownImage) result.image = shownImage;
         if (avatarMotion) result.motion = avatarMotion;
         if (avatarExpression) result.expression = avatarExpression;
         return res.json(result);
       }
+
+      // 何周目に何を呼んだかが分からないと、上限に当たる原因を追えない
+      console.log(
+        `[chat] ${i + 1}/${MAX_TOOL_ROUNDS} 周目: ` +
+          msg.tool_calls.map((t) => t.function?.name ?? "?").join(", "),
+      );
 
       // add assistant message with tool_calls
       convo.push(msg);
@@ -560,14 +602,31 @@ app.post("/api/chat", async (req, res) => {
           if (local.length > 0) {
             localPapersOffered = true;
             console.log(`[chat] search_articles("${args?.keywords}") -> manifest 優先 ${local.map((m) => m.id).join(", ")}`);
+            // 1件目はこの場で画面に出してしまう。show_image を呼び直させると
+            // モデルとの往復が1周ぶん増え、ツール上限に当たりやすくなる。
+            const shown = runShowImage({ id: local[0].id });
+            if (shown.ok) {
+              shownImage = {
+                id: shown.id,
+                filename: shown.filename,
+                title: shown.title,
+                description: shown.description,
+                ref: shown.ref,
+                year: shown.year,
+                url: shown.url,
+                qr: shown.qr,
+              };
+            }
             out = {
               ok: true,
               source: "local_manifest",
               note:
-                "この研究室自身の論文が見つかりました。外部検索は行っていません。"
-                + "まず show_image をこの id で呼び出して画面に表示し、返る description をもとに紹介してください。"
+                "この研究室自身の論文が見つかったので、1件目を画面に表示済みです。外部検索は行っていません。"
+                + "show_image を呼び直す必要はありません。displayed の description をもとに紹介してください。"
+                + "別の論文を出したい場合だけ other_papers の id で show_image を呼んでください。"
                 + "ユーザーがさらに他者・外部の文献を求めた場合は search_articles を呼び直せば外部検索が行われます。",
-              local_papers: local,
+              displayed: shown.ok ? shown : null,
+              other_papers: local.slice(1),
             };
           } else {
             out = await callMcpTool(name, args);
@@ -608,17 +667,31 @@ app.post("/api/chat", async (req, res) => {
       }
     }
 
-    const result = {
-      reply: useEnglish
+    // 上限まで使い切った。ここまでのツール結果は convo に入っているので、定型文で
+    // 打ち切らず、ツールを禁止してもう一度だけ呼び、ちゃんとした返答を作らせる。
+    console.warn(`[chat] ツール上限 ${MAX_TOOL_ROUNDS} 周に到達。ツール無しで最終応答を取得します`);
+    let reply = "";
+    try {
+      const data = await callChatModel(convo, null);
+      reply = data.choices?.[0]?.message?.content ?? "";
+    } catch (e) {
+      console.error("[chat] 最終応答の取得に失敗", e?.raw ?? e);
+    }
+    if (!reply) {
+      // 最後の呼び出しまで失敗したときだけ定型文に落とす
+      reply = useEnglish
         ? "Too many tool calls. Please try again with a shorter request."
-        : "ツール処理が多いため中断しました。もう一度短く指示してください。",
-    };
+        : "ツール処理が多いため中断しました。もう一度短く指示してください。";
+    }
+
+    const result = { reply };
     if (shownImage) result.image = shownImage;
     if (avatarMotion) result.motion = avatarMotion;
     if (avatarExpression) result.expression = avatarExpression;
     res.json(result);
   } catch (e) {
-    res.status(500).json({ error: String(e) });
+    // callChatModel は OpenAI の生レスポンスを e.raw に載せてくる
+    res.status(500).json({ error: e?.raw ?? String(e) });
   }
 });
 // 3) TTS（サーバ→mp3を返す）
