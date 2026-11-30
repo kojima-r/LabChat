@@ -247,6 +247,10 @@ type Live2DCanvasProps = {
   expression?: AvatarExpression | null;
   onMotionPhaseChange?: (phase: string) => void;
   onExpressionPhaseChange?: (phase: string) => void;
+  /**
+   * キャンバスは親要素いっぱいに広がる。これらは親にサイズが無いとき
+   * （高さの決まっていないコンテナに置かれた等）のフォールバックにだけ使う。
+   */
   canvasWidth?: number;
   canvasHeight?: number;
   /** 画面への収め方の上書き（省略時は ModelConfig.view）。デバッグパネルから触れる。 */
@@ -305,6 +309,9 @@ export default function Live2DCanvas({
   const lipSyncRef = useRef<LipSyncTimeline | null>(null);
   // 口の形の平滑化（デモの LipSyncDriver と同じく前回値から寄せる）
   const mouthRef = useRef({ open: 0, form: 0 });
+  // ResizeObserver が拾った最新のサイズ。描画ループの先頭で反映する
+  // （毎フレーム clientWidth を読むとレイアウトを強制的に確定させてしまうため）。
+  const pendingSizeRef = useRef<{ w: number; h: number } | null>(null);
   const onMotionPhaseChangeRef = useRef(onMotionPhaseChange);
   const onExpressionPhaseChangeRef = useRef(onExpressionPhaseChange);
   // いま描画しているモデルの id。読み込み完了までは前のモデルなので、
@@ -332,6 +339,8 @@ export default function Live2DCanvas({
     didInit.current = true;
 
     let raf = 0;
+    // 非同期初期化の途中で作ったものを後片付けへ渡す入れ物
+    const disposers: (() => void)[] = [];
     (async () => {
       dlog("=== Live2DCanvas 初期化 ===");
       await ensureCubismCore();
@@ -349,6 +358,31 @@ export default function Live2DCanvas({
       }
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      // バックバッファを親要素の実サイズに合わせる。
+      // **モデルを読み込む前**にやること。CubismLive2DModel.load は
+      // drawingBufferWidth/Height でクリッピングマスク用バッファを確保するので、
+      // 1100x1200 のまま読み込むと、あとで広げてもマスクだけ低解像度で残る。
+      {
+        const w = Math.max(1, Math.round(canvas.clientWidth) || canvasWidth);
+        const h = Math.max(1, Math.round(canvas.clientHeight) || canvasHeight);
+        canvas.width = w;
+        canvas.height = h;
+        gl.viewport(0, 0, w, h);
+        dlog(`キャンバス初期サイズ: ${w}x${h}`);
+      }
+
+      // ウィンドウサイズの変化を拾う。描画ループ側で反映する
+      const resizeObserver = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (!rect) return;
+        pendingSizeRef.current = {
+          w: Math.max(1, Math.round(rect.width)),
+          h: Math.max(1, Math.round(rect.height)),
+        };
+      });
+      resizeObserver.observe(canvas);
+      disposers.push(() => resizeObserver.disconnect());
 
       // Core が居る状態になってから Framework を読み込む（上の注意書き参照）
       const { CubismRuntime } = await import("../cubism/CubismRuntime");
@@ -382,6 +416,15 @@ export default function Live2DCanvas({
         // タブ復帰時の巨大な dt でモーションが飛ばないよう上限を設ける
         const dt = Math.min((now - last) / 1000, 0.1);
         last = now;
+
+        // ウィンドウサイズが変わっていたらバックバッファを合わせる
+        const pending = pendingSizeRef.current;
+        if (pending && (canvas.width !== pending.w || canvas.height !== pending.h)) {
+          canvas.width = pending.w;
+          canvas.height = pending.h;
+          gl.viewport(0, 0, pending.w, pending.h);
+          dlog(`キャンバスをリサイズ: ${pending.w}x${pending.h}`);
+        }
 
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
@@ -479,11 +522,12 @@ export default function Live2DCanvas({
 
     return () => {
       if (raf) cancelAnimationFrame(raf);
+      for (const dispose of disposers) dispose();
       modelRef.current?.release();
       modelRef.current = null;
       glRef.current = null;
     };
-    // canvasWidth / canvasHeight は生成時の1回だけ効く
+    // canvasWidth / canvasHeight はフォールバックなので初回だけ見れば足りる
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -810,7 +854,7 @@ export default function Live2DCanvas({
   }, [audioStream]);
 
   return (
-    <div style={{ position: "relative" }}>
+    <div style={{ position: "relative", width: "100%", height: "100%" }}>
       {(loadPhase !== "done" || loadError) && (
         <p
           style={{
@@ -830,12 +874,10 @@ export default function Live2DCanvas({
           {loadError ?? (loadPhase === "core" ? "Loading Live2D…" : "Loading model…")}
         </p>
       )}
-      <canvas
-        ref={canvasRef}
-        width={canvasWidth}
-        height={canvasHeight}
-        style={{ width: canvasWidth, height: canvasHeight, display: "block" }}
-      />
+      {/* バックバッファ（width/height 属性）は CSS の実サイズに合わせて
+          描画ループ側で設定する。ここで属性を付けると初期化前の一瞬だけ
+          既定の 300x150 で描かれてしまう。 */}
+      <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
     </div>
   );
 }

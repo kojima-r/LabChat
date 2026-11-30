@@ -1307,14 +1307,24 @@ function App() {
                 cursor: "pointer",
                 fontSize: 16,
                 pointerEvents: "auto",
+                // index.css の button 規則が padding: 0.6em 1.2em（=左右19.2px）を当てており、
+                // 32px の丸ボタンには大きすぎて X が中心から外れる。ここで打ち消して
+                // flex で中央に置く。lineHeight:1 は行ボックスの余白ぶんのズレ対策。
+                boxSizing: "border-box",
+                padding: 0,
+                lineHeight: 1,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
               }}
             >
               X
             </button>
           </div>
         )}
-        {/* Live2D アバター（左寄り） */}
-        <div style={{ position: "absolute", bottom: 0, left: 0, zIndex: 2 }}>
+        {/* Live2D アバター。描画領域はウィンドウ全体に一致させ、
+            画面内のどこに・どの大きさで出すかは ModelConfig.view（投影行列）で決める。 */}
+        <div style={{ position: "absolute", inset: 0, zIndex: 2 }}>
           {ClientLive2D
             ? <ClientLive2D
                 audioStream={remoteStream}
@@ -1325,8 +1335,6 @@ function App() {
                 expression={avatarExpression}
                 onMotionPhaseChange={setMotionPhase}
                 onExpressionPhaseChange={setExpressionPhase}
-                canvasWidth={1100}
-                canvasHeight={1200}
                 viewScale={avatarView.scale}
                 viewOffsetX={avatarView.offsetX}
                 viewOffsetY={avatarView.offsetY}
