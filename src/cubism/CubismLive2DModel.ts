@@ -180,6 +180,15 @@ export class CubismLive2DModel {
 
   // 3層それぞれ専用のマネージャ。ひとつに混ぜてはいけない
   private readonly foreground: MotionManagerLike = new CubismMotionManager();
+  /**
+   * 前景レイヤーの時間倍率。1 ならベンダーが作ったままの速さ。
+   *
+   * Cubism のモーションに速度指定は無いので、このレイヤーに渡す dt を伸縮して
+   * 速さを変える。形態遷移（7.47秒）の長さをデバッグパネルから詰めたい、という
+   * 用途のためのもので、他の前景モーション（表情・説明・考える）を再生した時点で
+   * 1 に戻る。フェードもろとも伸縮するので、モーション全体が素直に速く/遅くなる。
+   */
+  private foregroundSpeed = 1;
   // 待機ループは2本を別マネージャで常時回す（0.1.1 でベンダー実装がこの形になった）。
   // base は常に重み1、overlay を 0..1 で重ねる。止めないので位相が連続する。
   private readonly idleBase: MotionManagerLike = new CubismMotionManager();
@@ -432,7 +441,9 @@ export class CubismLive2DModel {
   async playMotion(
     group: string,
     index: number,
-    opts: { layer: MotionLayer; loop?: boolean } = { layer: "foreground" },
+    opts: { layer: MotionLayer; loop?: boolean; durationSeconds?: number | null } = {
+      layer: "foreground",
+    },
   ): Promise<number | null> {
     if (this.isActionLocked) {
       this.log(`アクション実行中のため破棄: ${group}[${index}]`);
@@ -446,7 +457,16 @@ export class CubismLive2DModel {
     // ループのたびにフェードインが再実行されるとパラメータが一瞬ベースラインへ落ちて
     // カクつくので切る（デモが待機ループで踏んだのと同じ問題）。
     if (loop) motion.setLoopFadeIn(false);
-    const duration = motion.getLoopDuration();
+    const authored = motion.getLoopDuration();
+    // durationSeconds が指定されていれば、その実時間で流れるよう前景の dt を伸縮する。
+    // 返す長さも実時間にそろえる（呼び出し側はこれで待機ループのブレンドと
+    // 保持ポーズの当て直しを合わせている）。
+    const scaled =
+      opts.layer === "foreground"
+        && typeof opts.durationSeconds === "number"
+        && opts.durationSeconds > 0
+        && authored > 0;
+    const duration = scaled ? opts.durationSeconds! : authored;
 
     if (opts.layer === "action") {
       this.action.stopAllMotions();
@@ -458,9 +478,14 @@ export class CubismLive2DModel {
     // 新しい保持ポーズは進行中の単発アクションを打ち切る
     this.action.stopAllMotions();
     this.currentAction = null;
+    // 速さの指定はこのモーション限り。指定の無い再生で必ず等速へ戻す。
+    this.foregroundSpeed = scaled ? authored / duration : 1;
     this.foreground.startMotionPriority(motion, false, PRIORITY_FORCE);
     this.currentForeground = `${group}[${index}]`;
-    this.log(`前景（保持ポーズ）: ${group}[${index}]${loop ? " ループ" : ""} (${duration.toFixed(2)}s)`);
+    this.log(
+      `前景（保持ポーズ）: ${group}[${index}]${loop ? " ループ" : ""} (${duration.toFixed(2)}s`
+        + `${scaled ? ` / 実長 ${authored.toFixed(2)}s を ${this.foregroundSpeed.toFixed(2)}倍速` : ""})`,
+    );
     return duration;
   }
 
@@ -635,7 +660,7 @@ export class CubismLive2DModel {
     if (!core) return;
 
     core.loadParameters(); // 前フレームの保持ポーズを復元
-    const foregroundUpdated = this.foreground.updateMotion(core, deltaSeconds);
+    const foregroundUpdated = this.foreground.updateMotion(core, deltaSeconds * this.foregroundSpeed);
     core.saveParameters(); // 保持ポーズを次フレームへ引き継ぐ
 
     // ここから下は saveParameters() の後なので、保持ポーズを汚さない

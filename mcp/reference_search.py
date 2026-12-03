@@ -1,3 +1,4 @@
+from itertools import islice
 from typing import List, TypedDict, Annotated
 from typing_extensions import TypedDict, Literal
 from pydantic import Field
@@ -34,21 +35,35 @@ async def search_articles(
     works = Works()
     all_articles = []
     for issn in issns:
-        hits = works.filter(issn=issn).query(bibliographic=keywords)
+        # query はスコアによる「並べ替え」であって絞り込みではない。filter(issn=...) に
+        # かかるのはそのジャーナルの全論文なので、イテレータを最後まで回すと
+        # 数万件を 20 件ずつ取りに行くことになり、事実上終わらない。
+        # スコア降順の上位 nhits 件だけを取る。
+        hits = (
+            works.filter(issn=issn)
+            .query(bibliographic=keywords)
+            .sort("score")
+            .order("desc")
+        )
 
-        articles = [{
-            "title": item.get("title")[0] or None,
-            "doi": item.get("URL") or None,
-            "journal": item.get("container-title")[0] or None,
-            "year": item.get("published").get("date-parts")[0][0] or 0,
-            "score": item.get("score") or 0,
-            "cited_count": item.get("is-referenced-by-count") or 0,
-        } for item in hits]
-        
-        all_articles += articles
-        
+        for item in islice(hits, nhits):
+            # Crossref のレコードは欠けている項目がある（title が空、published が無い等）。
+            # 1件の欠損で検索全体を落とさない。
+            articles_title = item.get("title") or []
+            container = item.get("container-title") or []
+            published = item.get("published") or {}
+            date_parts = (published.get("date-parts") or [[0]])[0] or [0]
+            all_articles.append({
+                "title": articles_title[0] if articles_title else None,
+                "doi": item.get("URL") or None,
+                "journal": container[0] if container else None,
+                "year": date_parts[0] or 0,
+                "score": item.get("score") or 0,
+                "cited_count": item.get("is-referenced-by-count") or 0,
+            })
+
     # sort
-    all_articles.sort(key=lambda a: -a.get(criterion))
+    all_articles.sort(key=lambda a: -(a.get(criterion) or 0))
     
     return all_articles[:nhits]
 

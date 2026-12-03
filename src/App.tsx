@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import "./App.css";
 import TodoPanel from "./components/TodoPanel";
 import { decodeVowelTimelineHeader } from "./cubism/vowelMouth";
+import { sameViewTransform } from "./cubism/viewTween";
 import type { LipSyncTimeline } from "./components/Live2DCanvas";
 import {
   AVATAR_EXPRESSIONS,
@@ -10,6 +11,7 @@ import {
   DEFAULT_MODEL_ID,
   defaultFormOf,
   getModelConfig,
+  resolveFormKey,
   viewsOf,
   type AvatarExpression,
   type AvatarMotion,
@@ -46,7 +48,113 @@ const SUBTITLE_PADDING = { y: 10, x: 18 };
  * scale は基準サイズ（横 45vw / 縦 80vh）に対する倍率、offset は画面サイズに対する割合で
  * 1.0 = 画面の半分ぶん動く。offsetY は上が正（アバターの上下と向きを揃える）。
  */
+/**
+ * アバターの大きさ・左右・上下（通常時 / 画像表示時）の保存先。
+ *
+ * この2組はデバッグパネルで実際の見え方を見ながら決めるしかない値なので、
+ * 決めたものがリロードで消えると毎回やり直しになる。モデルごとに持つ
+ * （モデルが変われば適切な収まりも変わるため）。
+ */
+const AVATAR_VIEWS_STORAGE_PREFIX = "labchat.avatarViews.";
+/** 形態遷移の長さ（秒）。avatarViews と同じく、詰めた値がリロードで消えないように保存する */
+const FORM_TRANSITION_STORAGE_PREFIX = "labchat.formTransitionSeconds.";
+/** スライダーの範囲（秒）。ベンダー実長は 7.47 秒なので、その上下を取れるようにしてある */
+const FORM_TRANSITION_MIN = 0.5;
+const FORM_TRANSITION_MAX = 15;
+/**
+ * ベンダー実長を1度も測れていないときにスライダーが置かれる位置（秒）。
+ * この納品物の 30 本はすべて 7.47 秒。実測が届いたらそちらを表示する。
+ */
+const DEFAULT_FORM_TRANSITION_SECONDS = 7.47;
+
+type AvatarViews = ReturnType<typeof viewsOf>;
+type ModelConfigLike = ReturnType<typeof getModelConfig>;
+
+/** 保存値は人手で書き換えられるので、読むたびに形を確かめる。 */
+function isViewTransform(v: unknown): v is AvatarViews["normal"] {
+  if (typeof v !== "object" || v === null) return false;
+  const o = v as Record<string, unknown>;
+  return (["scale", "offsetX", "offsetY"] as const).every(
+    (k) => typeof o[k] === "number" && Number.isFinite(o[k]),
+  );
+}
+
+function sameAvatarViews(a: AvatarViews, b: AvatarViews): boolean {
+  return sameViewTransform(a.normal, b.normal) && sameViewTransform(a.withImage, b.withImage);
+}
+
+/** 保存値があればそれを、無ければレジストリの既定値を返す。壊れていたら既定値。 */
+function loadAvatarViews(config: ModelConfigLike): AvatarViews {
+  const fallback = viewsOf(config);
+  try {
+    const raw = localStorage.getItem(AVATAR_VIEWS_STORAGE_PREFIX + config.id);
+    if (!raw) return fallback;
+    const parsed: unknown = JSON.parse(raw);
+    const o = parsed as Record<string, unknown> | null;
+    if (!o || !isViewTransform(o.normal) || !isViewTransform(o.withImage)) return fallback;
+    return { normal: o.normal, withImage: o.withImage };
+  } catch {
+    // プライベートモード等で読めないことがある。保存は補助機能なので黙って既定値へ
+    return fallback;
+  }
+}
+
+/** 保存した形態遷移の長さ。null は「ベンダー実長のまま」 */
+function loadFormTransitionSeconds(modelId: string): number | null {
+  try {
+    const raw = localStorage.getItem(FORM_TRANSITION_STORAGE_PREFIX + modelId);
+    if (!raw) return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < FORM_TRANSITION_MIN || n > FORM_TRANSITION_MAX) return null;
+    return n;
+  } catch {
+    // プライベートモード等で読めないことがある。保存は補助機能なので黙って既定へ
+    return null;
+  }
+}
+
+function saveFormTransitionSeconds(modelId: string, seconds: number | null): void {
+  try {
+    const key = FORM_TRANSITION_STORAGE_PREFIX + modelId;
+    // 既定（ベンダー実長）に戻したら消す。残すと、あとでベンダーの納品物が
+    // 差し替わっても古い秒数が勝ってしまう。
+    if (seconds === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, String(seconds));
+  } catch {
+    // 書けなくても動作は変えない（その回だけ保存されない）
+  }
+}
+
+function saveAvatarViews(config: ModelConfigLike, views: AvatarViews): void {
+  try {
+    const key = AVATAR_VIEWS_STORAGE_PREFIX + config.id;
+    // 既定値に戻したときは消す。残しておくと、あとで live2dModels.ts の既定値を
+    // 直しても古い保存値が勝ってしまい、変えたつもりが変わらない。
+    if (sameAvatarViews(viewsOf(config), views)) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(views));
+  } catch {
+    // 書けなくても動作は変えない（その回だけ保存されない）
+  }
+}
+
 const DEFAULT_IMAGE_VIEW = { scale: 1, offsetX: 0, offsetY: 0 };
+
+/**
+ * 画像を出しっぱなしにする上限ターン数（安全網）。
+ *
+ * 閉じるかどうかの判断そのものはモデルの hide_image に任せているが、
+ * gpt-5-nano がそれを呼び忘れても画像が永遠に残らないようにする。
+ * 1枚の図について何ターンも話し込むことはあるので、やや長めに取ってある。
+ */
+const IMAGE_MAX_TURNS = 8;
+
+/**
+ * バックグラウンドの文献検索が終わっていないか見に行く間隔(ms)。
+ *
+ * 検索自体が数秒〜十数秒かかるので、これより細かく刻んでも早く届かない。
+ * 見に行くのは検索を受け付けてから結果を受け取るまでのあいだだけ。
+ */
+const PENDING_SEARCH_POLL_MS = 2500;
 
 /** 画像キャプションのタイトル文字サイズ(rem)の既定値。従来の 14px 相当。 */
 const DEFAULT_CAPTION_FONT_SIZE = 0.875;
@@ -74,6 +182,59 @@ const BOTTOM_STACK = {
 
 /** 字幕の最大行数。これを超えた分は末尾を省略する。 */
 const SUBTITLE_MAX_LINES = 5;
+
+/**
+ * AI 側の吹き出しの上端位置(px)。通常時 / 画像表示時 の2組を持つ。
+ *
+ * 2組あるのはアバターの表示位置プリセットと同じ理由で、図が出ると画面の右半分が
+ * 埋まり、アバターも別の収まりへ動くので、吹き出しの落ち着く高さも変わるため。
+ * どちらが効くかの判定（`avatarViewKey`）はアバター側と同じ式を使う。2つの基準が
+ * ずれると、図が出た瞬間に片方だけ動くことになる。
+ *
+ * 単位は vh ではなく px。この値はデバッグパネルで実際の見え方を見ながら決めるもので、
+ * 保存先の localStorage はそもそも端末ごとなので、詰めた端末の画面に対する px で
+ * 持つほうが素直（vh にすると、合わせた端末では同じ値なのに数字だけ分かりにくくなる）。
+ */
+const SUBTITLE_TOP_STORAGE_KEY = "labchat.subtitleTops";
+const SUBTITLE_TOP_MIN = 0;
+const SUBTITLE_TOP_MAX = 600;
+const DEFAULT_SUBTITLE_TOPS = { normal: 24, withImage: 24 };
+type SubtitleTops = typeof DEFAULT_SUBTITLE_TOPS;
+
+/** 保存値は人手で書き換えられるので、読むたびに形と範囲を確かめる。 */
+function isSubtitleTop(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v)
+    && v >= SUBTITLE_TOP_MIN && v <= SUBTITLE_TOP_MAX;
+}
+
+function loadSubtitleTops(): SubtitleTops {
+  try {
+    const raw = localStorage.getItem(SUBTITLE_TOP_STORAGE_KEY);
+    if (!raw) return DEFAULT_SUBTITLE_TOPS;
+    const o: unknown = JSON.parse(raw);
+    const r = o as Record<string, unknown> | null;
+    if (!r || !isSubtitleTop(r.normal) || !isSubtitleTop(r.withImage)) return DEFAULT_SUBTITLE_TOPS;
+    return { normal: r.normal, withImage: r.withImage };
+  } catch {
+    // プライベートモード等で読めないことがある。保存は補助機能なので黙って既定へ
+    return DEFAULT_SUBTITLE_TOPS;
+  }
+}
+
+function saveSubtitleTops(tops: SubtitleTops): void {
+  try {
+    // 既定に戻したら消す。残すと、あとで既定値を直しても古い保存値が勝ってしまう
+    // （アバターの表示位置プリセットと同じ扱い）。
+    if (tops.normal === DEFAULT_SUBTITLE_TOPS.normal
+      && tops.withImage === DEFAULT_SUBTITLE_TOPS.withImage) {
+      localStorage.removeItem(SUBTITLE_TOP_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SUBTITLE_TOP_STORAGE_KEY, JSON.stringify(tops));
+    }
+  } catch {
+    // 書けなくても動作は変えない（その回だけ保存されない）
+  }
+}
 
 /** 字幕1段ぶんの置き場所。上下どちらに出すかは top / bottom を足して決める。 */
 const subtitleLayerStyle: CSSProperties = {
@@ -166,6 +327,12 @@ type ImageInfo = {
   filename: string;
   title: string;
   description: string;
+  /**
+   * この画像を出すときにアバターを変える形態（manifest.json の avatar_category 由来）。
+   * 形態キー（"shikaku"）・日本語名（「視覚」）・英語名（"sight"）のいずれでもよい。
+   * 形態を持たないモデルや、解決できない値のときは何もしない。
+   */
+  avatar_category?: string;
   /** 掲載先のジャーナル名・会議名（manifest.json 由来。title とは別に持つ） */
   ref?: string;
   /** その掲載年 */
@@ -174,6 +341,29 @@ type ImageInfo = {
   url?: string;
   /** その URL の QR コード画像のファイル名（グラフィカルアブストラクトにも焼き込んである） */
   qr?: string;
+};
+
+/**
+ * /api/chat と /api/chat/pending が返すもの。形は同じで、違うのは届くタイミングだけ
+ * （pending はバックグラウンドの文献検索が終わってから届く）。
+ *
+ * **舞台指示は入っていない。** サーバは返答を返した時点で T を走らせたままにし、
+ * こちらは reply をすぐ TTS に流してから stageId で受け取りに行く（StageResult）。
+ */
+type ChatResult = {
+  reply: string;
+  /** 舞台指示の引換券。/api/stage/{stageId} で受け取る */
+  stageId?: string;
+  /** まだ走っている文献検索の件数。> 0 のあいだフロントは結果を拾いに行く */
+  pendingSearch?: number;
+};
+
+/** /api/stage/{id} が返す舞台指示。発話が始まったあとに届く。 */
+type StageResult = {
+  image?: ImageInfo;
+  hideImage?: boolean;
+  motion?: AvatarMotion;
+  expression?: AvatarExpression;
 };
 
 type ChatMessage = {
@@ -231,8 +421,18 @@ function App() {
   // <img> 要素を使い回すため、一度失敗すると display:none が残って2枚目以降が
   // 永久に表示されなくなっていた。React が管理する state で持つ。
   const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
+  // failedImages の鏡。showImage は非同期のターン処理から呼ばれ、そこでは
+  // 登録された当時のレンダーの値しか見えない（messagesRef と同じ理由）。
+  // 「読み込みに失敗したから出し直したい」を取りこぼさないために ref で読む。
+  const failedImagesRef = useRef<ReadonlySet<string>>(failedImages);
   // 「閉じてから開く」の待ち行列。displayedImage が null になった次のコミットで表示する。
   const [pendingImage, setPendingImage] = useState<ImageInfo | null>(null);
+  // displayedImage の鏡。非同期のターン処理の中から同期的に読む必要がある
+  // （messagesRef と同じ理由）。用途は2つ: /api/chat に「いま何を出しているか」を
+  // 伝えること、そして下の imageTurnsRef と組にして出しっぱなしを検出すること。
+  const displayedImageRef = useRef<ImageInfo | null>(null);
+  // いまの画像が何ターン画面に残っているか。showImage / hideImage で 0 に戻す。
+  const imageTurnsRef = useRef(0);
   const [avatarMotion, setAvatarMotion] = useState<AvatarMotion | null>(null);
   const [avatarExpression, setAvatarExpression] = useState<AvatarExpression | null>(null);
   const [motionPhase, setMotionPhase] = useState("none");
@@ -241,10 +441,21 @@ function App() {
   const [avatarModelId, setAvatarModelId] = useState<string>(DEFAULT_MODEL_ID);
   const avatarModelConfig = getModelConfig(avatarModelId);
   const [avatarForm, setAvatarForm] = useState<string>(defaultFormOf(avatarModelConfig));
+  // avatarForm の鏡。applyForm は非同期のターン処理から呼ばれ、そこから見える
+  // avatarForm は**マイクを入れた瞬間のレンダーの値**で固定されている
+  // （ws.onmessage は startMic の中で1回だけ張られる）。state を直接読むと
+  // 「いまの形態」を誤認して変化を握り潰す（messagesRef / displayedImageRef と同じ理由）。
+  const avatarFormRef = useRef(avatarForm);
   // 画面への収め方（Cubism の投影行列に渡す）。モデルごとの既定値をパネルから微調整できる。
   // 表示パラメータは「通常時」と「論文などの画像ウィンドウ表示時」で別に持つ。
   // 画像は画面右側を占めるので、アバターの大きさ・左右・上下を出し分けたい。
-  const [avatarViews, setAvatarViews] = useState(() => viewsOf(avatarModelConfig));
+  const [avatarViews, setAvatarViews] = useState(() => loadAvatarViews(avatarModelConfig));
+  // 形態遷移（ベンダーの <from>_To_<to>）にかける秒数。null はベンダー実長のまま。
+  const [formTransitionSeconds, setFormTransitionSeconds] = useState<number | null>(() =>
+    loadFormTransitionSeconds(avatarModelId),
+  );
+  // ベンダー実長。既定で1度流したときに Live2DCanvas が測って知らせてくる。
+  const [authoredTransitionSeconds, setAuthoredTransitionSeconds] = useState<number | null>(null);
   // 画像ウィンドウの有無で参照する組を切り替える。
   // デバッグパネルのスライダーも「いま効いている側」を直接いじるので、
   // 画像表示時の値を詰めたいときは実際に画像を出した状態で動かす。
@@ -284,11 +495,21 @@ function App() {
     | "speaking";       // TTS 再生中
 
   const [aiPhase, setAiPhase] = useState<AiPhase>("idle");
+  // aiPhase の鏡。ポーリングの中から「いま喋っているか」を同期的に見るため。
+  const aiPhaseRef = useRef<AiPhase>(aiPhase);
+  // バックグラウンドで走っている文献検索の件数。> 0 のあいだだけ結果を拾いに行く。
+  const [pendingSearchCount, setPendingSearchCount] = useState(0);
   // 最新ターンID（古い非同期処理が state を上書きしないため）
   const turnIdRef = useRef(0);
   // chat/tts の中断用（barge-in でも使える）
   const chatAbortRef = useRef<AbortController | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
+  // 舞台指示の取得中断用。発話の裏で走っているので barge-in で止める相手が1つ増える。
+  const stageAbortRef = useRef<AbortController | null>(null);
+  // ターンごとの「この発話に添える図」。舞台指示と会話ログへの追記はどちらが先に
+  // なるか決まっていない（バッチ再生では TTS を取り終えてから追記する）ので、
+  // 両方からここを見て取りこぼさないようにする。
+  const stageImageByTurnRef = useRef<Map<number, ImageInfo>>(new Map());
 
   // turnId ごとの計測結果を保持
   type Latency = { sttMs?: number; chatMs?: number; ttsMs?: number };
@@ -302,12 +523,55 @@ function App() {
   const [subtitleEnabled, setSubtitleEnabled] = useState(true);
   // 字幕フォントサイズ（rem）
   const [subtitleFontSize, setSubtitleFontSize] = useState(1.4);
+  // AI 側の吹き出しの上端位置(px)。通常時 / 画像表示時 の2組
+  const [subtitleTops, setSubtitleTops] = useState<SubtitleTops>(() => loadSubtitleTops());
   // turnId -> TTS streaming の create 時刻
   const ttsStreamStartMsRef = useRef<Map<number, number>>(new Map());
 
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    aiPhaseRef.current = aiPhase;
+  }, [aiPhase]);
+
+  useEffect(() => {
+    failedImagesRef.current = failedImages;
+  }, [failedImages]);
+
+  useEffect(() => {
+    avatarFormRef.current = avatarForm;
+  }, [avatarForm]);
+
+  /**
+   * アバターの表示パラメータを更新して、同時にブラウザへ保存する。
+   * パネルからの変更は必ずここを通す（保存を effect でやると、モデル切り替えの
+   * コミットで「新しいモデルの id に古い値」を書いてしまう）。
+   */
+  const updateAvatarViews = (updater: (v: AvatarViews) => AvatarViews) => {
+    const next = updater(avatarViews);
+    setAvatarViews(next);
+    saveAvatarViews(avatarModelConfig, next);
+  };
+
+  /** AI 字幕の位置も同じ扱い（更新と保存を1か所にまとめる）。 */
+  const updateSubtitleTops = (updater: (t: SubtitleTops) => SubtitleTops) => {
+    const next = updater(subtitleTops);
+    setSubtitleTops(next);
+    saveSubtitleTops(next);
+  };
+
+  /** 形態を変える（変化があるときだけ。理由をログに残す） */
+  const applyForm = (next: string, why: string) => {
+    const current = avatarFormRef.current;
+    if (!next || next === current) return;
+    console.log(`[Avatar] form "${current}" -> "${next}" (${why})`);
+    // 鏡をここで同期的に進める。1ターンの中で showImage と hideImage が続けて
+    // 走ることがあり、effect による更新を待っていると2回目が古い値を見る。
+    avatarFormRef.current = next;
+    setAvatarForm(next);
+  };
 
   /**
    * 画像を表示する。既に何か出ている場合はいったん閉じてから開く。
@@ -318,6 +582,23 @@ function App() {
    * 「null がコミットされた次のレンダー」という React 自身のサイクルに乗せる。
    */
   const showImage = (next: ImageInfo) => {
+    // すでに同じ画像が出ているなら、張り替えずに何もしない。
+    // gpt-5-nano は説明を続けている間にも同じ画像で show_image を呼び直すことがあり、
+    // そのたびに「閉じてから開く」が走って <img> が作り直されるので一瞬ちらつく。
+    // 読み込みに失敗している場合だけは例外で、出し直して再挑戦させる。
+    // 形態は変えない（同じ画像なので変わりようがない）が、出しっぱなしの
+    // ターン数は数え直す。まだこの画像の話題が続いているということなので。
+    const current = displayedImageRef.current;
+    if (
+      current &&
+      current.id === next.id &&
+      current.filename === next.filename &&
+      !failedImagesRef.current.has(next.filename)
+    ) {
+      imageTurnsRef.current = 0;
+      return;
+    }
+
     // 明示的に表示し直すときは、過去の失敗は忘れて再挑戦させる
     setFailedImages((prev) => {
       if (!prev.has(next.filename)) return prev;
@@ -327,12 +608,39 @@ function App() {
     });
     setDisplayedImage(null); // まず閉じる
     setPendingImage(next); // 閉じ終わったら開く
+    displayedImageRef.current = next;
+    imageTurnsRef.current = 0;
+
+    // 画像を出して説明を始めるタイミングで、その画像に割り当てられた形態へ切り替える。
+    // 形態の切り替えは Live2DCanvas 側でベンダーの <from>_To_<to> 遷移モーションになり、
+    // 背景アイドルのブレンドもその尺に合わせて動く（CLAUDE.md の Live2D 節を参照）。
+    //
+    // avatar_category が無い／解決できない画像では既定形態に戻す。こうすると
+    // 「いまの形態 = いま出している画像」が常に成り立ち、前の論文の形態が residue として
+    // 残らない（デバッグパネルで選んだ形態も、画像を出した時点で上書きされる）。
+    const form = resolveFormKey(avatarModelConfig, next.avatar_category);
+    if (!form && next.avatar_category) {
+      // 黙って無視すると manifest の綴り間違いに気づけない
+      console.warn(
+        `[Avatar] manifest の avatar_category "${next.avatar_category}" は `
+        + `モデル "${avatarModelConfig.id}" の形態に見つかりません（既定形態に戻します）`,
+      );
+    }
+    applyForm(form ?? defaultFormOf(avatarModelConfig), `image "${next.id}"`);
   };
 
-  /** 画像を閉じる（待っている表示予約も破棄する）。 */
-  const hideImage = () => {
+  /**
+   * 画像を閉じる（待っている表示予約も破棄する）。
+   * 手動（×ボタン）でも自動（話題が変わった・出しっぱなし）でも必ずここを通し、
+   * アバターの形態を既定（riken では 通常）に戻す。形態が変われば
+   * Live2DCanvas 側でベンダーの `<from>_To_default` 遷移モーションが流れる。
+   */
+  const hideImage = (reason = "手動") => {
     setPendingImage(null);
     setDisplayedImage(null);
+    displayedImageRef.current = null;
+    imageTurnsRef.current = 0;
+    applyForm(defaultFormOf(avatarModelConfig), `画像を閉じた（${reason}）`);
   };
 
   // 閉じ終わった（displayedImage === null）タイミングで、待っている画像を表示する。
@@ -355,7 +663,9 @@ function App() {
     const cfg = getModelConfig(avatarModelId);
     console.log(`[Avatar] model -> "${avatarModelId}" (${cfg.ja}) settings=${cfg.settingsUrl} form=${defaultFormOf(cfg) || "-"}`);
     setAvatarForm(defaultFormOf(cfg));
-    setAvatarViews(viewsOf(cfg));
+    setAvatarViews(loadAvatarViews(cfg));
+    setFormTransitionSeconds(loadFormTransitionSeconds(avatarModelId));
+    setAuthoredTransitionSeconds(null);
   }, [avatarModelId]);
 
   // ---- アバター デバッグ操作 ----
@@ -418,9 +728,16 @@ function App() {
     setAiPhase(phase);
   };
 
-  
-  // for burge-in
-  const stopTtsImmediately = () => {
+
+  /**
+   * 鳴っている音を止めるだけ。**通信は切らない。**
+   *
+   * 新しい発話を再生する前の後始末にも使うので、ここで進行中の fetch を
+   * abort してはいけない。barge-in（= このターン自体を捨てる）との違いがそれで、
+   * 両者を1つの関数にしていたために、喋り出すたびに**そのターン自身の**
+   * /api/stage の取得が中断され、図・形態・動作・表情が一度も届かなくなっていた。
+   */
+  const stopAudioPlayback = () => {
     // 非ストリーミング再生停止
     if (currentAudioRef.current) {
       try {
@@ -430,7 +747,7 @@ function App() {
       currentAudioRef.current = null;
     }
 
-    
+
     // ストリーミング Speech API streaming 停止
     streamingAbortRef.current?.abort();
     streamingAbortRef.current = null;
@@ -449,10 +766,16 @@ function App() {
     // キュー破棄
     audioQueueRef.current = [];
     playingRef.current = false;
+  };
 
-    // 進行中の chat/tts をキャンセル（古い処理が speaking/thinking を上書きしない）
+  // for burge-in（ターンごと捨てる。音を止めたうえで通信も切る）
+  const stopTtsImmediately = () => {
+    stopAudioPlayback();
+
+    // 進行中の chat/tts/stage をキャンセル（古い処理が speaking/thinking を上書きしない）
     chatAbortRef.current?.abort();
     ttsAbortRef.current?.abort();
+    stageAbortRef.current?.abort();
 
     // 状態は「listening」に（マイクON前提）
     setAiPhase(isMicOn ? "listening" : "idle");
@@ -677,15 +1000,214 @@ function App() {
     // 空白をTに置換し、タイムゾーン+09:00を付与
     return jstString.replace(' ', 'T') + '+09:00';
   };
+  /**
+   * チャット結果（返答・画像・アバター指示）を画面と音声に流し込む。
+   *
+   * 通常のターンと、あとから届く文献検索の報告の両方がここを通る。両者で違うのは
+   * 「いつ呼ばれるか」だけで、やることは同じなので1箇所にまとめてある。
+   */
+  /**
+   * 舞台指示を取りに行き、届いたら反映する。**待たない**のが要点で、呼び出し側は
+   * これを投げたらすぐ TTS に進む。barge-in では stageAbortRef で打ち切る。
+   */
+  const runStage = (stageId: string | undefined, turnId: number, signal: AbortSignal) => {
+    if (!stageId) return;
+    const t0 = performance.now();
+    void (async () => {
+      try {
+        const r = await fetch(`/api/stage/${encodeURIComponent(stageId)}`, { signal });
+        if (!r.ok) throw new Error(await r.text());
+        const data = await r.json();
+        const stage: StageResult = {
+          image: data.image ?? undefined,
+          hideImage: data.hideImage === true,
+          motion: data.motion ?? undefined,
+          expression: data.expression ?? undefined,
+        };
+        console.log(
+          `[Stage] +${Math.round(performance.now() - t0)}ms motion=${stage.motion ?? "-"} `
+            + `expression=${stage.expression ?? "-"} image=${stage.image?.id ?? "-"} `
+            + `hide=${stage.hideImage ? "yes" : "no"}`,
+        );
+        applyStage(stage, turnId);
+      } catch (e) {
+        if ((e as { name?: string } | null)?.name === "AbortError") return;
+        console.warn("[Stage] 取得に失敗（アバターはそのまま）", e);
+      }
+    })();
+  };
+
+  /**
+   * 舞台指示（画像・動作・表情）を画面に反映する。
+   *
+   * 発話より**あと**に呼ばれる。サーバは返答を返した時点で T を走らせたままにし、
+   * こちらは先に喋り出しているので、これが届くのは発話の2〜3秒後になる。
+   */
+  const applyStage = (stage: StageResult, turnId: number) => {
+    if (turnId !== turnIdRef.current) return;
+
+    // 画像表示（既に出ているものは閉じてから差し替える）
+    if (stage.image) {
+      showImage(stage.image);
+      // 字幕（会話ログ）側のメッセージにも後付けで図を添える。
+      // 発話を始めた時点ではまだどの図か分かっていない。
+      stageImageByTurnRef.current.set(turnId, stage.image);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === `a-${turnId}` ? { ...m, image: stage.image } : m)),
+      );
+    } else if (displayedImageRef.current) {
+      // 新しい画像が来なかったターン。いま出している画像をまだ出しておくか決める。
+      imageTurnsRef.current += 1;
+      if (stage.hideImage) {
+        // モデルが「話題が変わった」と判断した
+        hideImage("話題が離れた");
+      } else if (imageTurnsRef.current >= IMAGE_MAX_TURNS) {
+        // モデルが show_image を呼び忘れたときの安全網
+        hideImage(`${IMAGE_MAX_TURNS}ターン経過`);
+      }
+    }
+
+    // アバター動作
+    if (stage.motion) {
+      setAvatarMotion(stage.motion);
+    }
+
+    // アバター表情
+    if (stage.expression) {
+      setAvatarExpression(stage.expression);
+    }
+  };
+
+  /**
+   * 返答を喋る。舞台指示は待たない（applyStage が後から追いつく）。
+   */
+  const speakReply = async (
+    chatResult: ChatResult,
+    turnId: number,
+    ttsAbort: AbortController,
+  ) => {
+    // TTS を取りに行く前に speaking 表示（ただしこのターンのみ）
+    setPhaseSafely(turnId, "speaking");
+
+    if (ttsStreamingEnabled) {
+      // --- assistant メッセージを追加（Chat/TTS ms を meta に入れる）---
+      const lat2 = latencyByTurnRef.current.get(turnId) ?? {};
+      const assistantMsg: ChatMessage = {
+        id: `a-${turnId}`,
+        role: "assistant",
+        content: chatResult.reply,
+        // 舞台指示が先に届いていればここで入る。遅れて届いた分は applyStage が足す
+        image: stageImageByTurnRef.current.get(turnId),
+        meta: { chatMs: lat2.chatMs },// ttsMs はcompletedで入れる
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+      //
+      console.log("Using TTS streaming:", chatResult.reply);
+      await playTtsViaSpeechApiStreaming(chatResult.reply, turnId);
+      
+    } else {// バッチ
+  
+      // TTS計測
+      const ttsT0 = performance.now();
+      const audioUrl = await backendTtsToBlobUrl(chatResult.reply, ttsAbort.signal);
+      const ttsMs = Math.round(performance.now() - ttsT0);
+      if (turnId !== turnIdRef.current) {
+        URL.revokeObjectURL(audioUrl);
+        return;
+      }
+      const lat1 = latencyByTurnRef.current.get(turnId) ?? {};
+      latencyByTurnRef.current.set(turnId, { ...lat1, ttsMs });
+      // --- assistant メッセージを追加（Chat/TTS ms を meta に入れる）---
+      const lat2 = latencyByTurnRef.current.get(turnId) ?? {};
+      const assistantMsg: ChatMessage = {
+        id: `a-${turnId}`,
+        role: "assistant",
+        content: chatResult.reply,
+        // 舞台指示が先に届いていればここで入る。遅れて届いた分は applyStage が足す
+        image: stageImageByTurnRef.current.get(turnId),
+        meta: { chatMs: lat2.chatMs, ttsMs: lat2.ttsMs },
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+
+      // キュー再生
+      audioQueueRef.current.push(audioUrl);
+      void playQueue(turnId);
+    }
+    // TODOリストの更新
+    setTodoRefreshKey((k) => k + 1);
+  };
+
+  // ---- バックグラウンドの文献検索の結果を拾う ----
+  //
+  // search_articles はサーバ側で「受付」になり、R は待たずに「探しますね」と返す。
+  // 検索が終わるとサーバに報告文が溜まるので、こちらが手の空いたときだけ取りに行く。
+  // 喋っている最中・考えている最中に割り込ませないのはそのため（取りに行った時点で
+  // サーバはジョブを捨てるので、受け取れる状態のときにだけ叩く）。
+  const pollInFlightRef = useRef(false);
+  const pollPendingSearch = async () => {
+    if (pollInFlightRef.current) return;
+    if (aiPhaseRef.current === "thinking" || aiPhaseRef.current === "speaking") return;
+    if (playingRef.current) return;
+    pollInFlightRef.current = true;
+    try {
+      const turnBefore = turnIdRef.current;
+      const q = displayedImageRef.current?.id ?? "";
+      const r = await fetch(`/api/chat/pending?displayedImageId=${encodeURIComponent(q)}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      setPendingSearchCount(Number(data.pending ?? 0));
+      if (!data.reply) return;
+      // 取りに行っているあいだに新しい発話が始まっていたら、そちらを優先する
+      if (turnIdRef.current !== turnBefore) {
+        console.warn("[search] 報告を受け取ったが新しいターンが始まっているので捨てる");
+        return;
+      }
+      const chatResult: ChatResult = {
+        reply: String(data.reply ?? "").trim(),
+        stageId: data.stageId ?? undefined,
+      };
+      // 普通のターンと同じ扱いにする（barge-in で止められるよう turnId を進める）
+      const turnId = ++turnIdRef.current;
+      const ttsAbort = new AbortController();
+      const stageAbort = new AbortController();
+      ttsAbortRef.current = ttsAbort;
+      stageAbortRef.current = stageAbort;
+      console.log("[search] 検索結果の報告:", chatResult.reply);
+      runStage(chatResult.stageId, turnId, stageAbort.signal);
+      await speakReply(chatResult, turnId, ttsAbort);
+      if (turnId === turnIdRef.current) setAiPhase(isMicOn ? "listening" : "idle");
+    } catch (e) {
+      console.warn("[search] 結果の取得に失敗", e);
+    } finally {
+      pollInFlightRef.current = false;
+    }
+  };
+  // interval からは常に最新のレンダーの関数を呼ぶ（張りっぱなしにすると
+  // isMicOn などを受付時点の値で固定してしまう）
+  const pollPendingSearchRef = useRef(pollPendingSearch);
+  useEffect(() => {
+    pollPendingSearchRef.current = pollPendingSearch;
+  });
+  useEffect(() => {
+    if (pendingSearchCount <= 0) return;
+    const t = window.setInterval(() => {
+      void pollPendingSearchRef.current();
+    }, PENDING_SEARCH_POLL_MS);
+    return () => window.clearInterval(t);
+  }, [pendingSearchCount]);
+
   const handleUtteranceFinal = async (utterance: string, turnId: number) => {
     try {
       // 既存の chat/tts をキャンセル（新しい発話が来たら古い処理は止める）
       chatAbortRef.current?.abort();
       ttsAbortRef.current?.abort();
+      stageAbortRef.current?.abort();
       const chatAbort = new AbortController();
       const ttsAbort = new AbortController();
+      const stageAbort = new AbortController();
       chatAbortRef.current = chatAbort;
       ttsAbortRef.current = ttsAbort;
+      stageAbortRef.current = stageAbort;
 
       setPhaseSafely(turnId, "thinking");
       
@@ -710,74 +1232,17 @@ function App() {
       // 即時に historyForChat を使うため ref を使う
       historyForChat = [...messagesRef.current, userMsg];
       const chatResult = await backendChat(historyForChat, chatAbort.signal);
-      const reply = chatResult.reply;
       const chatMs = Math.round(performance.now() - chatT0);
       // turn が古ければ結果を捨てる（既存のガード）
       if (turnId !== turnIdRef.current) return;
       latencyByTurnRef.current.set(turnId, { ...lat0, chatMs });
 
-      // 画像表示（既に出ているものは閉じてから差し替える）
-      if (chatResult.image) {
-        showImage(chatResult.image);
-      }
+      // 文献検索を受け付けたターンなら、ここから結果を拾いに行く係が動き出す
+      setPendingSearchCount(chatResult.pendingSearch ?? 0);
 
-      // アバター動作
-      if (chatResult.motion) {
-        setAvatarMotion(chatResult.motion);
-      }
-
-      // アバター表情
-      if (chatResult.expression) {
-        setAvatarExpression(chatResult.expression);
-      }
-
-      // TTS を取りに行く前に speaking 表示（ただしこのターンのみ）
-      setPhaseSafely(turnId, "speaking");
-
-      if (ttsStreamingEnabled) {
-        // --- assistant メッセージを追加（Chat/TTS ms を meta に入れる）---
-        const lat2 = latencyByTurnRef.current.get(turnId) ?? {};
-        const assistantMsg: ChatMessage = {
-          id: `a-${turnId}`,
-          role: "assistant",
-          content: reply,
-          image: chatResult.image,
-          meta: { chatMs: lat2.chatMs },// ttsMs はcompletedで入れる
-        };
-        setMessages((prev) => [...prev, assistantMsg]);
-        //
-        console.log("Using TTS streaming:", reply);
-        await playTtsViaSpeechApiStreaming(reply, turnId);
-        
-      } else {// バッチ
-  
-        // TTS計測
-        const ttsT0 = performance.now();
-        const audioUrl = await backendTtsToBlobUrl(reply, ttsAbort.signal);
-        const ttsMs = Math.round(performance.now() - ttsT0);
-        if (turnId !== turnIdRef.current) {
-          URL.revokeObjectURL(audioUrl);
-          return;
-        }
-        const lat1 = latencyByTurnRef.current.get(turnId) ?? {};
-        latencyByTurnRef.current.set(turnId, { ...lat1, ttsMs });
-        // --- assistant メッセージを追加（Chat/TTS ms を meta に入れる）---
-        const lat2 = latencyByTurnRef.current.get(turnId) ?? {};
-        const assistantMsg: ChatMessage = {
-          id: `a-${turnId}`,
-          role: "assistant",
-          content: reply,
-          image: chatResult.image,
-          meta: { chatMs: lat2.chatMs, ttsMs: lat2.ttsMs },
-        };
-        setMessages((prev) => [...prev, assistantMsg]);
-
-        // キュー再生
-        audioQueueRef.current.push(audioUrl);
-        void playQueue(turnId);
-      }
-      // TODOリストの更新
-      setTodoRefreshKey((k) => k + 1);
+      // 舞台指示は投げっぱなしにして、すぐ喋り出す。これが分離の目的そのもの。
+      runStage(chatResult.stageId, turnId, stageAbort.signal);
+      await speakReply(chatResult, turnId, ttsAbort);
     } catch (e: any) {
       if (e?.name === "AbortError") return;
       console.error(e);
@@ -786,7 +1251,7 @@ function App() {
     }
   };
 
-  const backendChat = async (history: ChatMessage[], signal: AbortSignal): Promise<{ reply: string; image?: ImageInfo; motion?: AvatarMotion; expression?: AvatarExpression }> => {
+  const backendChat = async (history: ChatMessage[], signal: AbortSignal): Promise<ChatResult> => {
     console.log("Sending to backend chat:", history);
     const r = await fetch(`/api/chat`, {
       method: "POST",
@@ -794,6 +1259,9 @@ function App() {
       body: JSON.stringify({
         messages: history.map(({ role, content }) => ({ role, content })),
         isEnglishConversation,
+        // いま画面に出ている画像。サーバはこれをシステムプロンプトに書き、
+        // 「その話題が続いているか」を判断させて hide_image を使えるようにする。
+        displayedImageId: displayedImageRef.current?.id ?? null,
       }),
       signal,
     });
@@ -802,9 +1270,8 @@ function App() {
     console.log("Replying to backend chat:", data.reply);
     return {
       reply: String(data.reply ?? "").trim(),
-      image: data.image ?? undefined,
-      motion: data.motion ?? undefined,
-      expression: data.expression ?? undefined,
+      stageId: data.stageId ?? undefined,
+      pendingSearch: Number(data.pendingSearch ?? 0),
     };
   };
 
@@ -823,8 +1290,10 @@ function App() {
   const streamingAudioRef = useRef<HTMLAudioElement | null>(null);
   const streamingAbortRef = useRef<AbortController | null>(null);
   const playTtsViaSpeechApiStreaming = async (text: string, turnId: number) => {
-    // barge-in 等で前の音声を止める
-    stopTtsImmediately();
+    // 前の発話が鳴っていれば止める。**音だけ**を止めること: ここで
+    // stopTtsImmediately() を呼ぶと、いま喋ろうとしているターン自身の
+    // /api/stage 取得まで abort してしまう（図も形態も永久に来なくなる）。
+    stopAudioPlayback();
 
     const ac = new AbortController();
     streamingAbortRef.current = ac;
@@ -1089,7 +1558,10 @@ function App() {
         <div
           style={{
             ...subtitleLayerStyle,
-            top: 24,
+            // 図の出し入れで落ち着く高さが変わるので、アバターと同じ2プリセット制。
+            top: subtitleTops[avatarViewKey],
+            // 図が出た瞬間に跳ばず、ユーザー側の字幕と同じ速さで移る
+            transition: "top 0.4s ease",
           }}
         >
           <div
@@ -1293,7 +1765,7 @@ function App() {
               </div>
             )}
             <button
-              onClick={hideImage}
+              onClick={() => hideImage("手動")}
               style={{
                 position: "absolute",
                 top: 2,
@@ -1338,6 +1810,9 @@ function App() {
                 viewScale={avatarView.scale}
                 viewOffsetX={avatarView.offsetX}
                 viewOffsetY={avatarView.offsetY}
+                viewKey={avatarViewKey}
+                formTransitionSeconds={formTransitionSeconds}
+                onFormTransitionAuthored={setAuthoredTransitionSeconds}
               />
             : !disableLive2D && <p style={{ opacity: .7, fontSize: "2rem", padding: 40 }}>Loading Live2D…</p>
           }
@@ -1579,6 +2054,48 @@ function App() {
             </button>
           </div>
 
+          {/* 形態遷移の長さ。ベンダーの <from>_To_<to> は30本とも同じ実長（7.47秒）で、
+              その間は前景レイヤーが遷移に占有されるので、表情や説明ポーズの当て直しも
+              ここで決まる長さだけ遅れる。短くすると変身は速いが、あっさり見える。 */}
+          {avatarModelConfig.forms && (
+            <label
+              style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}
+            >
+              <span style={{ minWidth: 92 }}>
+                {isEnglishConversation ? "Form change" : "形態変化"}
+              </span>
+              <input
+                type="range"
+                min={FORM_TRANSITION_MIN}
+                max={FORM_TRANSITION_MAX}
+                step={0.1}
+                value={formTransitionSeconds ?? authoredTransitionSeconds ?? DEFAULT_FORM_TRANSITION_SECONDS}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setFormTransitionSeconds(v);
+                  saveFormTransitionSeconds(avatarModelId, v);
+                }}
+                style={{ flex: "1 1 180px" }}
+              />
+              <span style={{ fontVariantNumeric: "tabular-nums", minWidth: 96 }}>
+                {formTransitionSeconds === null
+                  ? `${(authoredTransitionSeconds ?? DEFAULT_FORM_TRANSITION_SECONDS).toFixed(2)}s${
+                      isEnglishConversation ? " (vendor)" : "（既定）"
+                    }`
+                  : `${formTransitionSeconds.toFixed(1)}s`}
+              </span>
+              <button
+                disabled={formTransitionSeconds === null}
+                onClick={() => {
+                  setFormTransitionSeconds(null);
+                  saveFormTransitionSeconds(avatarModelId, null);
+                }}
+              >
+                {isEnglishConversation ? "Vendor length" : "既定に戻す"}
+              </button>
+            </label>
+          )}
+
           {/* 表示位置・大きさ。Cubism の投影行列に渡すのでモデルごとに要調整。
               通常時と画像表示時の2組を並べて出し、どちらも個別に動かせるようにする
               （片方を詰めるために実際にその状態を作らなくてよい）。
@@ -1632,7 +2149,7 @@ function App() {
                       step={c.step}
                       value={view[c.key]}
                       onChange={(e) =>
-                        setAvatarViews((v) => ({
+                        updateAvatarViews((v) => ({
                           ...v,
                           [row.viewKey]: { ...v[row.viewKey], [c.key]: parseFloat(e.target.value) },
                         }))
@@ -1641,24 +2158,52 @@ function App() {
                     <strong style={{ minWidth: 42 }}>{view[c.key].toFixed(2)}</strong>
                   </label>
                 ))}
+                {/* AI 側の吹き出しの上端(px)。アバターの一部としてこの行に同居させる。
+                    上の3つが Cubism の投影行列なのに対しこれは DOM の `top` なので、
+                    値の持ち場所も別（subtitleTops / localStorage の別キー）。
+                    同じ行にあるのは「通常時 / 画像表示時」という同じ切り替えで動くからで、
+                    判定は上の3つとまったく同じ avatarViewKey を見ている。 */}
+                <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span>{isEnglishConversation ? "Bubble Y" : "吹き出し上下"}</span>
+                  <input
+                    type="range"
+                    min={SUBTITLE_TOP_MIN}
+                    max={SUBTITLE_TOP_MAX}
+                    step={2}
+                    value={subtitleTops[row.viewKey]}
+                    onChange={(e) =>
+                      updateSubtitleTops((t) => ({
+                        ...t,
+                        [row.viewKey]: parseFloat(e.target.value),
+                      }))
+                    }
+                    disabled={!subtitleEnabled}
+                  />
+                  <strong style={{ minWidth: 42 }}>{subtitleTops[row.viewKey]}px</strong>
+                </label>
+                {/* リセットとコピーはこの行ぜんぶ（枠取り＋吹き出し）を対象にする。
+                    同じ行に並べておきながら片方だけ戻る/写るほうが分かりにくい。 */}
                 <button
-                  onClick={() =>
-                    setAvatarViews((v) => ({
+                  onClick={() => {
+                    updateAvatarViews((v) => ({
                       ...v,
                       [row.viewKey]: viewsOf(avatarModelConfig)[row.viewKey],
-                    }))
-                  }
+                    }));
+                    updateSubtitleTops((t) => ({
+                      ...t,
+                      [row.viewKey]: DEFAULT_SUBTITLE_TOPS[row.viewKey],
+                    }));
+                  }}
                 >
                   {isEnglishConversation ? "Reset" : "リセット"}
                 </button>
-                {/* 片方を詰めたらもう片方へ写せるようにしておく */}
+                {/* 片方を詰めたらもう片方へ写せるようにしておく（吹き出しも一緒に） */}
                 <button
-                  onClick={() =>
-                    setAvatarViews((v) => ({
-                      ...v,
-                      [row.viewKey === "normal" ? "withImage" : "normal"]: { ...v[row.viewKey] },
-                    }))
-                  }
+                  onClick={() => {
+                    const other = row.viewKey === "normal" ? "withImage" : "normal";
+                    updateAvatarViews((v) => ({ ...v, [other]: { ...v[row.viewKey] } }));
+                    updateSubtitleTops((t) => ({ ...t, [other]: t[row.viewKey] }));
+                  }}
                 >
                   {isEnglishConversation ? "Copy to other" : "もう一方へコピー"}
                 </button>

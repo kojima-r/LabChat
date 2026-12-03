@@ -96,6 +96,10 @@ export type ModelConfig = {
   viewWithImage?: ViewTransform;
   /** 形態を持つモデルのみ */
   forms?: AvatarFormDef[];
+  /**
+   * 既定の形態。起動時・モデル切り替え時に加え、画像を閉じたときや
+   * avatar_category を持たない画像を出したときの戻り先でもある。
+   */
   defaultForm?: string;
   /** まばたきを自前で駆動するか（ベンダーがまばたきを用意していないモデル向け） */
   manualBlink: boolean;
@@ -289,9 +293,11 @@ const rikenConfig: ModelConfig = {
   // 画像表示中の値。まずは通常時と同じにしてあるので、デバッグパネルで詰めてここに書き戻す
   viewWithImage: { scale: 0.9, offsetX: 0, offsetY: 0 },
   forms: RIKEN_FORMS,
-  // 五感形態のうち、喜怒哀楽と4ポーズがすべて揃っているのは 視覚/聴覚/味覚/触覚/嗅覚。
-  // 会話アバターとして 視覚 を初期形態にする。
-  defaultForm: "shikaku",
+  // 何も提示していないときの立ち姿は 通常。画像（manifest の avatar_category）が
+  // 五感形態を要求したときだけそちらへ移り、閉じたら 通常 へ戻る。
+  // 注意: ベンダーは 通常 に あいさつ/驚き/説明/考える を用意していないので、
+  // この形態でいる間その4モーションは無効になる（喜怒哀楽・うなずきは効く）。
+  defaultForm: "default",
   // EyeBlink グループが空でベンダーもまばたきを付けていないため自前で駆動する
   manualBlink: true,
   // Haru 系のパラメータ名（ParamAngle*/ParamEyeBall*）を持たないので視線追従はしない
@@ -362,7 +368,29 @@ export function viewsOf(config: ModelConfig): { normal: ViewTransform; withImage
   return { normal: config.view, withImage: config.viewWithImage ?? config.view };
 }
 
-/** そのモデルの初期形態。形態を持たないモデルは空文字。 */
+/** そのモデルの既定形態（起動時の形態であり、画像を閉じたときの戻り先）。形態を持たないモデルは空文字。 */
 export function defaultFormOf(config: ModelConfig): string {
   return config.defaultForm ?? config.forms?.[0]?.key ?? "";
+}
+
+/**
+ * manifest.json の `avatar_category` を、そのモデルの形態キーに解決する。
+ *
+ * 形態を持たないモデル（Haru）や、綴りの合わない値は null を返して無視する
+ * ― manifest は人手で編集するファイルなので、不正な値でも落とさない。
+ * キーのほか日本語名（「視覚」）・英語名（"sight"）でも引けるようにしてあるのは
+ * 同じ理由で、"shikaku" という内部表記だけを強制しないため。
+ */
+export function resolveFormKey(
+  config: ModelConfig,
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const raw = value.trim();
+  if (raw === "") return null;
+  const lower = raw.toLowerCase();
+  const hit = config.forms?.find(
+    (f) => f.key.toLowerCase() === lower || f.ja === raw || f.en.toLowerCase() === lower,
+  );
+  return hit ? hit.key : null;
 }

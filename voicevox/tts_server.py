@@ -194,12 +194,129 @@ import subprocess
 import threading
 from typing import Iterator
 
-def wav_bytes_to_mp3_stream(wav_bytes: bytes, bitrate: str = "128k") -> Iterator[bytes]:
+# ---- 文ごとに合成して、出来た先頭から流す ----
+# voicevox_core の synthesis() は渡したテキストを**全部**合成し終えるまで1バイトも
+# 返さない。論文の説明のような長い返答だと最初の音が出るまで数秒かかる
+# （実測: 4文 128文字で 2.38秒、先頭1文だけなら 0.46秒）。画像を出した瞬間に
+# アバターは形態遷移を始めるので、その間ずっと黙っていることになる。
+# そこで文単位に切り、1文合成できたところから mp3 を流し始める。
+# create_audio_query は全文でも 13ms なので、母音タイムライン（ヘッダ）は
+# 従来どおり合成の前に全文ぶんまとめて作れる。
+
+SENTENCE_ENDERS = "。．！？!?\n"
+# 句点の直後に続くときは前の文に付ける閉じ記号
+SENTENCE_CLOSERS = "」』）)】〉》”’\"'"
+# 括弧の中では切らない（「これは有効である。」と述べた → 1文のまま）。
+# 引用符は開きと閉じが同じ字で数えられないので入れない。
+SENTENCE_OPEN_BRACKETS = "「『（(【〈《"
+SENTENCE_CLOSE_BRACKETS = "」』）)】〉》"
+# これ以下の長さなら切っても得がないので一度に合成する
+SPLIT_MIN_TOTAL_CHARS = 40
+# 切れ端がこれより短ければ前の文にくっつける（「はい。」だけで1回合成しない）
+MERGE_UNDER_CHARS = 8
+
+
+def split_sentences(text: str) -> list[str]:
+    """句点で文に切る。読点では切らない（1文の抑揚を壊さないため）。"""
+    stripped = text.strip()
+    if len(stripped) <= SPLIT_MIN_TOTAL_CHARS:
+        return [stripped]
+
+    parts: list[str] = []
+    buf = ""
+    depth = 0
+    i = 0
+    while i < len(stripped):
+        ch = stripped[i]
+        buf += ch
+        i += 1
+        if ch in SENTENCE_OPEN_BRACKETS:
+            depth += 1
+        elif ch in SENTENCE_CLOSE_BRACKETS:
+            depth = max(0, depth - 1)
+        elif ch in SENTENCE_ENDERS and depth == 0:
+            # 「…です。」と述べた。 の閉じ括弧は前の文に付ける
+            while i < len(stripped) and stripped[i] in SENTENCE_CLOSERS:
+                buf += stripped[i]
+                i += 1
+            if buf.strip():
+                parts.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        parts.append(buf.strip())
+
+    # 短い切れ端は隣にくっつける（先頭だけは後ろへ）
+    merged: list[str] = []
+    for part in parts:
+        if merged and len(part) < MERGE_UNDER_CHARS:
+            merged[-1] += part
+        else:
+            merged.append(part)
+    if len(merged) > 1 and len(merged[0]) < MERGE_UNDER_CHARS:
+        merged[1] = merged[0] + merged[1]
+        del merged[0]
+    return merged or [stripped]
+
+
+# WAV のビット深度 -> ffmpeg の生 PCM フォーマット名
+_PCM_FORMATS = {8: "u8", 16: "s16le", 24: "s24le", 32: "s32le"}
+
+
+def parse_wav(wav: bytes) -> tuple[int, int, int, bytes]:
+    """WAV(bytes) -> (サンプリングレート, チャンネル数, ビット深度, PCM本体)。
+
+    1文ずつ合成したものをつなぐので、WAV ヘッダを捨てて生 PCM にしてから
+    1つの ffmpeg に流す。WAV ファイルをそのまま連結しても ffmpeg は先頭の
+    ヘッダしか読まず、2文目以降は捨てられる。
+    """
+    if len(wav) < 12 or wav[0:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        raise RuntimeError("VOICEVOX の出力が WAV ではありません")
+    fmt: bytes | None = None
+    data: bytes | None = None
+    pos = 12
+    while pos + 8 <= len(wav):
+        chunk_id = wav[pos : pos + 4]
+        size = int.from_bytes(wav[pos + 4 : pos + 8], "little")
+        body = wav[pos + 8 : pos + 8 + size]
+        if chunk_id == b"fmt ":
+            fmt = body
+        elif chunk_id == b"data":
+            data = body
+        pos += 8 + size + (size & 1)  # チャンクは偶数境界
+    if fmt is None or len(fmt) < 16 or data is None:
+        raise RuntimeError("WAV に fmt / data チャンクがありません")
+    channels = int.from_bytes(fmt[2:4], "little")
+    rate = int.from_bytes(fmt[4:8], "little")
+    bits = int.from_bytes(fmt[14:16], "little")
+    return rate, channels, bits, data
+
+
+def synthesize_mp3_stream(queries: list, style_id: int, bitrate: str = "128k") -> Iterator[bytes]:
+    """文ごとに合成しながら、**1本の** ffmpeg で連続した mp3 にして流す generator。
+
+    文ごとに mp3 を作って連結してはいけない。mp3 は1ファイルごとにエンコーダ遅延と
+    パディングが入るので、境目のたびに尺が伸びて母音タイムラインと口がずれていく。
+    エンコーダを1つにすれば、出力は切れ目のない1本の mp3 になる。
+
+    合成は書き込みスレッド側で行う。ffmpeg の stdout を読むのは呼び出し側
+    （この generator）なので、どちらかのパイプが詰まってももう一方は進める。
+    """
+    first_wav = synthesizer.synthesis(queries[0], style_id)
+    rate, channels, bits, first_pcm = parse_wav(first_wav)
+    pcm_format = _PCM_FORMATS.get(bits)
+    if pcm_format is None:
+        raise RuntimeError(f"未対応のビット深度です: {bits}bit")
+    log(f"  1/{len(queries)}文目 合成完了: wav {len(first_wav)}バイト"
+        f" ({rate}Hz {channels}ch {bits}bit)")
+
     proc = subprocess.Popen(
         [
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "error",
+            "-f", pcm_format,
+            "-ar", str(rate),
+            "-ac", str(channels),
             "-i", "pipe:0",
             "-vn",
             "-acodec", "libmp3lame",
@@ -212,28 +329,39 @@ def wav_bytes_to_mp3_stream(wav_bytes: bytes, bitrate: str = "128k") -> Iterator
         stderr=subprocess.DEVNULL,   # ★詰まり回避
         bufsize=0,
     )
-
     assert proc.stdin is not None
     assert proc.stdout is not None
 
+    failure: list[BaseException] = []
+
+    def _write(buf: bytes) -> None:
+        mv = memoryview(buf)
+        step = 64 * 1024
+        for i in range(0, len(mv), step):
+            proc.stdin.write(mv[i : i + step])
+
     def _writer():
         try:
-            # ★大きいバイト列を分割して書く（BrokenPipeは無視）
-            mv = memoryview(wav_bytes)
-            step = 64 * 1024
-            for i in range(0, len(mv), step):
-                proc.stdin.write(mv[i:i+step])
-            proc.stdin.close()
+            _write(first_pcm)
+            for n, query in enumerate(queries[1:], start=2):
+                wav = synthesizer.synthesis(query, style_id)
+                _, _, _, pcm = parse_wav(wav)
+                _write(pcm)
+                log(f"  {n}/{len(queries)}文目 合成完了: wav {len(wav)}バイト")
         except BrokenPipeError:
-            pass
-        except Exception:
+            pass  # 聞き手が切った（barge-in）。残りの文は合成しない
+        except BaseException as e:  # noqa: BLE001 - 原因を名指しでログに残す
+            failure.append(e)
+            log(f"  合成が途中で失敗しました: {type(e).__name__}: {e}")
+            traceback.print_exc(file=sys.stdout)
+            sys.stdout.flush()
+        finally:
             try:
                 proc.stdin.close()
             except Exception:
                 pass
 
-    t = threading.Thread(target=_writer, daemon=True)
-    t.start()
+    threading.Thread(target=_writer, daemon=True).start()
 
     try:
         while True:
@@ -243,6 +371,8 @@ def wav_bytes_to_mp3_stream(wav_bytes: bytes, bitrate: str = "128k") -> Iterator
             yield chunk
 
         rc = proc.wait(timeout=120)
+        if failure:
+            raise failure[0]
         if rc != 0:
             raise RuntimeError(f"ffmpeg failed: returncode={rc}")
     finally:
@@ -250,61 +380,6 @@ def wav_bytes_to_mp3_stream(wav_bytes: bytes, bitrate: str = "128k") -> Iterator
             proc.kill()
         except Exception:
             pass
-
-"""
-def wav_bytes_to_mp3_stream(wav_bytes: bytes, bitrate: str = "128k") -> Iterator[bytes]:
-    #
-    #WAV(bytes) -> ffmpeg -> MP3(bytes) をストリーミングで返す generator
-    #
-    # ffmpeg が必要
-    # -i pipe:0 で stdin からWAV
-    # -f mp3 pipe:1 で stdout にMP3
-    proc = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-i", "pipe:0",
-            "-vn",
-            "-acodec", "libmp3lame",
-            "-b:a", bitrate,
-            "-f", "mp3",
-            "pipe:1",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-    )
-
-    try:
-        assert proc.stdin is not None
-        assert proc.stdout is not None
-
-        # WAV を一気に入力（VOICEVOXが返すWAVはメモリ上にあるため）
-        proc.stdin.write(wav_bytes)
-        proc.stdin.close()
-
-        # stdout をチャンクで返す
-        while True:
-            chunk = proc.stdout.read(64 * 1024)
-            if not chunk:
-                break
-            yield chunk
-
-        # ffmpeg 終了待ち
-        proc.wait(timeout=100)
-
-        if proc.returncode != 0:
-            err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="ignore")
-            raise RuntimeError(f"ffmpeg failed: {err}")
-
-    finally:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-"""
 # ---- 口の形のための母音タイムライン ----
 # riken_live2d_controller/src/audio/vowelMouth.ts の buildVowelTimeline と同じ組み立て。
 # 各モーラの子音時間は母音のスパンへ畳み込む（口は子音の間も母音の形を保つ）。
@@ -366,6 +441,51 @@ def encode_vowel_timeline(timeline: dict) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+# 文と文の間に入れる無音（秒、speed_scale をかける前の値）。
+# 全文を一度に合成したときの文間ポーズは実測 0.38〜0.48 秒あるのに、
+# 文ごとに分けると各文の前後無音（既定 0.1 秒ずつ）しか入らず、続けて喋って
+# いるように詰まって聞こえる。2文目以降の pre_phoneme_length を伸ばして補う。
+SENTENCE_GAP_SECONDS = 0.45
+
+
+def space_out_queries(queries: list) -> None:
+    """2文目以降の前無音を伸ばし、文間を全文合成と同じくらいのポーズにする。"""
+    for i in range(1, len(queries)):
+        post = _field(queries[i - 1], "post_phoneme_length", 0.0) or 0.0
+        try:
+            queries[i].pre_phoneme_length = max(0.0, SENTENCE_GAP_SECONDS - post)
+        except Exception:  # noqa: BLE001 - 間が詰まるだけなので合成は続ける
+            log("  前無音を設定できませんでした（文間が詰まって聞こえます）")
+            return
+
+
+def concat_vowel_timelines(queries: list) -> dict:
+    """文ごとの audio_query を、つないだ音声1本ぶんのタイムラインにする。
+
+    つないだ音声は「1文目の前無音 → 1文目 → (1文目の後無音 + 2文目の前無音) → …」
+    なので、文の切れ目の無音を pau として明示的に並べる。ここを省くと以降の
+    モーラが全部早まり、口が音より先に動く。
+    """
+    vowels: list[str] = []
+    durations: list[float] = []
+    t0 = 0.0
+    for i, query in enumerate(queries):
+        timeline = build_vowel_timeline(query)
+        if i == 0:
+            t0 = timeline["t0"]
+        else:
+            speed = _field(queries[i - 1], "speed_scale", 1.0) or 1.0
+            if speed <= 0:
+                speed = 1.0
+            prev_post = (_field(queries[i - 1], "post_phoneme_length", 0.0) or 0.0) / speed
+            vowels.append("pau")
+            durations.append(round(prev_post + timeline["t0"], 4))
+        if timeline["v"]:
+            vowels.extend(timeline["v"].split(","))
+            durations.extend(timeline["d"])
+    return {"t0": t0, "v": ",".join(vowels), "d": durations}
+
+
 @app.post("/tts-stream")
 def tts_stream(
     text: str = Body(..., embed=True),
@@ -383,17 +503,24 @@ def tts_stream(
     log(f"/tts-stream text={len(text)}文字 style_id={style_id} bitrate={bitrate}")
 
     # VOICEVOX: text -> audio_query -> wav(bytes)
-    audio_query = synthesizer.create_audio_query(text, style_id)
-    log(f"  audio_query: アクセント句 {len(audio_query.accent_phrases)}件"
-        f" speed_scale={getattr(audio_query, 'speed_scale', '?')}"
-        f" pre_phoneme_length={getattr(audio_query, 'pre_phoneme_length', '?')}")
+    # 合成は文ごとに行い、出来た先頭から流す（synthesize_mp3_stream のコメント参照）。
+    # audio_query だけは全文ぶんここで作る（実測 13ms）。母音タイムラインが
+    # これで決まるので、音の1バイト目より先にヘッダへ載せられる。
+    parts = split_sentences(text)
+    audio_queries = [synthesizer.create_audio_query(part, style_id) for part in parts]
+    if len(audio_queries) > 1:
+        space_out_queries(audio_queries)
+    log(f"  audio_query: {len(parts)}文"
+        f" アクセント句 {sum(len(_field(q, 'accent_phrases', [])) for q in audio_queries)}件"
+        f" speed_scale={getattr(audio_queries[0], 'speed_scale', '?')}"
+        f" pre_phoneme_length={getattr(audio_queries[0], 'pre_phoneme_length', '?')}")
 
     # 母音タイムラインは synthesis の前に作れる（合成を待たせない）。
     # 口の形が無くても音声は返したいので、失敗しても例外は外へ出さない。
     # 常に付ける目印で「古いプロセス」と「タイムライン生成が落ちた」を区別できるようにする。
     headers = {"X-Tts-Server-Features": SERVER_FEATURES}
     try:
-        timeline = build_vowel_timeline(audio_query)
+        timeline = concat_vowel_timelines(audio_queries)
         encoded = encode_vowel_timeline(timeline)
         headers["X-Vowel-Timeline"] = encoded
         log(f"  母音タイムライン: {len(timeline['d'])}モーラ"
@@ -405,11 +532,9 @@ def tts_stream(
         traceback.print_exc(file=sys.stdout)
         sys.stdout.flush()
 
-    wav = synthesizer.synthesis(audio_query, style_id)
-    log(f"  合成完了: wav {len(wav)}バイト")
-
-    # wav -> mp3 ストリーム
-    gen = wav_bytes_to_mp3_stream(wav, bitrate=bitrate)
+    # ここではまだ合成しない。generator なので、ヘッダを送り終えてから
+    # 1文目の合成が始まる。
+    gen = synthesize_mp3_stream(audio_queries, style_id, bitrate=bitrate)
     log(f"  ストリーム開始 (返すヘッダ: {', '.join(headers)})")
 
     return StreamingResponse(gen, media_type="audio/mpeg", headers=headers)

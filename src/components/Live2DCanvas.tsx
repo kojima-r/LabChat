@@ -1,4 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  advanceViewTween,
+  beginViewTween,
+  sameViewTransform,
+  settledViewTween,
+  VIEW_TWEEN_SECONDS,
+  type ViewTweenState,
+} from "../cubism/viewTween";
 
 // ⚠ CubismRuntime / CubismLive2DModel は @framework/* を静的 import しており、
 // Framework 側は「モジュール評価時」にグローバルの Live2DCubismCore を参照する
@@ -257,6 +265,20 @@ type Live2DCanvasProps = {
   viewScale?: number;
   viewOffsetX?: number;
   viewOffsetY?: number;
+  /**
+   * いまどの組の view を渡しているか（通常時 / 画像表示時）。
+   * **この値が変わったときだけ**カメラを時間をかけて動かす。同じ組のまま数値が
+   * 変わるのはデバッグパネルのスライダー操作なので、そちらは即反映させたい。
+   */
+  viewKey?: string;
+  /**
+   * 形態遷移（ベンダーの `<from>_To_<to>`）にかける秒数。
+   * `null`／省略でベンダーの実長（この納品物では30本とも 7.47 秒）のまま。
+   * 値を入れると前景レイヤーの時間を伸縮して、その秒数で流れるようにする。
+   */
+  formTransitionSeconds?: number | null;
+  /** ベンダー実長を1度だけ親へ知らせる（デバッグパネルが既定値として表示する） */
+  onFormTransitionAuthored?: (seconds: number) => void;
 };
 
 declare global {
@@ -287,6 +309,9 @@ export default function Live2DCanvas({
   viewScale,
   viewOffsetX,
   viewOffsetY,
+  viewKey,
+  formTransitionSeconds = null,
+  onFormTransitionAuthored,
 }: Live2DCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const didInit = useRef(false);
@@ -303,7 +328,10 @@ export default function Live2DCanvas({
 
   // 描画ループから常に最新を読むための ref
   const configRef = useRef<ModelConfig>(config);
-  const viewRef = useRef<ViewTransform>(config.view);
+  // 画面への収め方。通常時 ↔ 画像表示時の切り替えをコサインで補間するので、
+  // 「目標値」ではなく補間の状態そのものを持つ。描画に渡すのは .value。
+  const viewTweenRef = useRef<ViewTweenState>(settledViewTween(config.view));
+  const lastViewKeyRef = useRef<string | undefined>(viewKey);
   const mouseRef = useRef({ x: 0, y: 0, inside: false });
   const meterRef = useRef<LipSyncMeter | null>(null);
   const lipSyncRef = useRef<LipSyncTimeline | null>(null);
@@ -322,11 +350,20 @@ export default function Live2DCanvas({
   // 以降の effect より先に宣言してあるので、下の effect からは常に最新が読める。
   useEffect(() => {
     configRef.current = getModelConfig(modelId);
-    viewRef.current = {
+    const viewTarget = {
       scale: viewScale ?? config.view.scale,
       offsetX: viewOffsetX ?? config.view.offsetX,
       offsetY: viewOffsetY ?? config.view.offsetY,
     };
+    if (viewKey !== lastViewKeyRef.current) {
+      // 通常時 ↔ 画像表示時の切り替え。時間をかけて寄せる
+      lastViewKeyRef.current = viewKey;
+      viewTweenRef.current = beginViewTween(viewTweenRef.current, viewTarget, VIEW_TWEEN_SECONDS);
+    } else if (!sameViewTransform(viewTweenRef.current.target, viewTarget)) {
+      // 同じ組のまま値が変わった = デバッグパネルのスライダー。補間せず即反映する
+      // （1目盛り動かすたびに 0.6 秒かけられると値を詰められない）
+      viewTweenRef.current = settledViewTween(viewTarget);
+    }
     lipSyncRef.current = lipSync ?? null;
     onMotionPhaseChangeRef.current = onMotionPhaseChange;
     onExpressionPhaseChangeRef.current = onExpressionPhaseChange;
@@ -396,7 +433,7 @@ export default function Live2DCanvas({
       window.__live2d = {
         getModel: () => modelRef.current,
         getConfig: () => configRef.current,
-        getView: () => viewRef.current,
+        getView: () => viewTweenRef.current.value,
         // リップシンクが動かないときの一次切り分け用
         mouth: () => ({
           ...(modelRef.current?.mouthState ?? {}),
@@ -472,7 +509,9 @@ export default function Live2DCanvas({
         }
 
         model.update(dt);
-        model.draw(gl.drawingBufferWidth, gl.drawingBufferHeight, viewRef.current);
+        // 通常時 ↔ 画像表示時のカメラ移動を1フレーム進める
+        viewTweenRef.current = advanceViewTween(viewTweenRef.current, dt);
+        model.draw(gl.drawingBufferWidth, gl.drawingBufferHeight, viewTweenRef.current.value);
 
         // ---- リップシンクのログ ----
         // 喋っている間だけ出す。audioStream は発話が終わっても残り続けるので、
@@ -658,6 +697,18 @@ export default function Live2DCanvas({
     expression: undefined as AvatarExpression | null | undefined,
     ready: -1,
   });
+  // 形態遷移が終わるまで保持ポーズを当てずに待たせるためのタイマーと世代番号。
+  // 新しい apply が走ったら、前の遷移が張った予約は無効にする。
+  const heldPoseTimerRef = useRef<number | null>(null);
+  const applyGenRef = useRef(0);
+  // 形態遷移の長さ（デバッグパネル）。apply エフェクトの依存には入れない。
+  // スライダーを動かした瞬間に遷移をやり直す必要はなく、次の形態変化から効けばよい。
+  const formTransitionSecondsRef = useRef(formTransitionSeconds);
+  formTransitionSecondsRef.current = formTransitionSeconds;
+  const onFormTransitionAuthoredRef = useRef(onFormTransitionAuthored);
+  onFormTransitionAuthoredRef.current = onFormTransitionAuthored;
+  // ベンダー実長は1度測れば十分（30本とも同じ長さ）
+  const authoredTransitionRef = useRef<number | null>(null);
 
   useEffect(() => {
     const cfg = getModelConfig(modelId);
@@ -680,14 +731,16 @@ export default function Live2DCanvas({
     const motionChanged = !reloaded && last.motion !== motion;
     const expressionChanged = !reloaded && last.expression !== expression;
     lastAppliedRef.current = { modelId, form: formKey, motion, expression, ready: modelReady };
+    // この apply の世代。非同期に走る遷移待ちが、追い越されたことを判定するために使う。
+    const gen = ++applyGenRef.current;
     dlog(
       `apply: model=${modelId} form=${formKey || "-"} motion=${motion ?? "null"} expression=${expression ?? "null"}` +
         ` [${[reloaded && "reloaded", formChanged && "form", motionChanged && "motion", expressionChanged && "expression"].filter(Boolean).join(",") || "変化なし"}]`,
     );
 
-    // --- 前景: 形態の切り替え（ベンダーの `<from>_To_<to>` 遷移モーション）---
-    // 背景の待機ループはこの遷移モーションの実長にかけて混ぜ替える。固定のフェード時間を
-    // 決め打ちせず、ベンダーが遷移に持たせた長さにそのまま合わせる。
+    // --- 背景: 待機ループ2本の重み ---
+    // 形態が変わったときは、下の遷移モーションの実長にかけて混ぜ替える。固定のフェード
+    // 時間を決め打ちせず、ベンダーが遷移に持たせた長さにそのまま合わせる。
     const idleMix = cfg.idle ? cfg.idle.mixForForm(formKey) : 0;
     if (cfg.idle && reloaded) {
       // 読み込み直後は2本とも開始する（以後は止めない。止めると位相が跳ぶ）
@@ -695,29 +748,21 @@ export default function Live2DCanvas({
     } else if (!cfg.idle && reloaded) {
       model.stopIdle();
     }
-    let playedTransition = false;
-    if (formChanged) {
-      const transition = cfg.resolveFormTransition?.(last.form, formKey);
-      if (transition) {
-        playedTransition = true;
-        void model
-          .playMotion(transition.group, transition.index, {
-            layer: transition.layer ?? "foreground",
-            loop: transition.loop,
-          })
-          .then((duration) => {
-            // 遷移が流れなかった場合でも待機ループの重みは合わせる
-            model.setIdleMix(idleMix, duration ?? 0);
-          });
-      } else {
-        model.setIdleMix(idleMix, 0);
-      }
-    }
+    // --- 前景レイヤーへの適用（= 保持ポーズ: 表情と foreground モーション）---
+    //
+    // ベンダーがどう作ったかでレイヤーが変わる（FileMotionEntry.layer）:
+    //   action     … あいさつ/驚き/うなずき。重ねて再生し、終わると保持ポーズへ戻る
+    //   foreground … 説明/考える/喜怒哀楽。保持ポーズそのものを差し替える
+    // そのため foreground 側の motion は表情と同じレイヤーを奪い合う（ベンダーの設計通り）。
+    // 形態遷移モーションもこの前景レイヤーなので、下の遷移ブロックが走るときは
+    // ここの適用を遷移の終了まで遅らせる（即座に当てると遷移が1フレームで潰れる）。
+    const motionEntry = motionName === "neutral" ? null : cfg.resolveMotion(motionName, formKey);
+    // entry が無いとき（neutral / そのモデル・形態に存在しないモーション）も前景側の扱い
+    const motionLayer: "foreground" | "action" = motionEntry
+      ? motionEntry.layer ?? "action"
+      : "foreground";
 
-    // --- 前景レイヤー（= 表情。保持ポーズ）---
-    // 形態遷移を流した直後は上書きしない。遷移モーションの行き先が「その形態の素の
-    // 立ち姿」なので、すぐ表情を重ねると遷移が一瞬で潰れてしまう。
-    if ((reloaded || formChanged || expressionChanged) && !(playedTransition && !expressionChanged)) {
+    const applyExpression = () => {
       if (cfg.resolveExpression) {
         // .exp3.json を持つモデル: モーションと独立したレイヤーに当てる
         const expId = cfg.resolveExpression(expressionName);
@@ -746,22 +791,18 @@ export default function Live2DCanvas({
       } else {
         onExpressionPhaseChangeRef.current?.("unsupported");
       }
-    }
+    };
 
-    // --- motion prop ---
-    // ベンダーがどう作ったかでレイヤーが変わる（FileMotionEntry.layer）:
-    //   action     … あいさつ/驚き/うなずき。重ねて再生し、終わると保持ポーズへ戻る
-    //   foreground … 説明/考える/喜怒哀楽。保持ポーズそのものを差し替える
-    // そのため foreground 側の motion は表情と同じレイヤーを奪い合う（ベンダーの設計通り）。
-    if (motionChanged) {
-      const entry = motionName === "neutral" ? null : cfg.resolveMotion(motionName, formKey);
-      if (entry) {
-        const layer = entry.layer ?? "action";
+    const applyMotionProp = () => {
+      if (motionEntry) {
+        const layer = motionEntry.layer ?? "action";
         void model
-          .playMotion(entry.group, entry.index, { layer, loop: entry.loop })
+          .playMotion(motionEntry.group, motionEntry.index, { layer, loop: motionEntry.loop })
           .then((duration) => {
             onMotionPhaseChangeRef.current?.(
-              duration !== null ? `${layer}:${entry.group}` : `${layer}:failed(${entry.group})`,
+              duration !== null
+                ? `${layer}:${motionEntry.group}`
+                : `${layer}:failed(${motionEntry.group})`,
             );
           });
       } else if (motionName === "neutral") {
@@ -776,8 +817,95 @@ export default function Live2DCanvas({
         // このモデル・形態にはそのモーションが無い（例: 通常形態のあいさつ）
         onMotionPhaseChangeRef.current?.(`none:${motionName}`);
       }
+    };
+
+    /** 保持ポーズをまとめて当てる。表情が先、foreground モーションが後（後勝ち）。 */
+    const applyHeldPose = (why: string) => {
+      dlog(`保持ポーズを適用（${why}）: expression=${expressionName} motion=${motionName}`);
+      if (reloaded || formChanged || expressionChanged) applyExpression();
+      if (motionChanged && motionLayer === "foreground") applyMotionProp();
+    };
+
+    /**
+     * 単発アクション（あいさつ/驚き/うなずき）を重ねる。
+     *
+     * 保持ポーズに重なるだけなので形態遷移を潰しはしないが、あいさつ/驚きは
+     * **アクションロック**を取る（`CubismLive2DModel.isActionLocked`）。両方を同時に
+     * 投げるとモーションファイルの読み込み順しだいでアクションが先に始まり、遅れて
+     * 読み終えた遷移モーションが「アクション実行中のため破棄」されてしまう ―
+     * 形態が変わったのに変身モーションが流れたり流れなかったりする原因。
+     * そこで遷移を流すときは、遷移の開始が確定してからこちらを重ねる。
+     * 待つのはモーション1本の読み込み（2回目以降はキャッシュ）だけで、遷移の全長ではない。
+     */
+    const playActionMotion = () => {
+      if (motionChanged && motionLayer === "action") applyMotionProp();
+    };
+
+    // --- 前景: 形態の切り替え（ベンダーの `<from>_To_<to>` 遷移モーション）---
+    //
+    // 遷移モーションは前景レイヤーの保持ポーズそのものなので、表情や foreground
+    // モーションを直後に当てると1フレームで潰れ、「変身」が全く見えない。
+    // デバッグパネルで形態だけ変えたときは上書きが来ないので見えていたが、画像表示の
+    // ように形態・モーション・表情が同じターンで届くと必ず潰れていた。
+    // そこで遷移中は前景に触らず、遷移モーションの実長だけ待ってから当て直す
+    // （ベンダーの納品物は30本とも 7.47 秒。ここも固定値は置かず実長に従う）。
+    let playedTransition = false;
+    if (formChanged) {
+      const transition = cfg.resolveFormTransition?.(last.form, formKey);
+      if (transition) {
+        playedTransition = true;
+        dlog(`形態遷移: ${last.form} -> ${formKey} (${transition.group})`);
+        const want = formTransitionSecondsRef.current;
+        void model
+          .playMotion(transition.group, transition.index, {
+            layer: transition.layer ?? "foreground",
+            loop: transition.loop,
+            durationSeconds: want,
+          })
+          .then((duration) => {
+            // ベンダー実長をデバッグパネルの既定表示に使う。指定なしで流したときの
+            // 戻り値がそのまま実長なので、そのときだけ拾う。
+            if (duration !== null && want == null && authoredTransitionRef.current === null) {
+              authoredTransitionRef.current = duration;
+              onFormTransitionAuthoredRef.current?.(duration);
+            }
+            // 遷移が流れなかった場合でも待機ループの重みは合わせる
+            model.setIdleMix(idleMix, duration ?? 0);
+            // 新しい apply に追い越されていたら、その apply が前景を持っている
+            if (applyGenRef.current !== gen) return;
+            if (duration === null) {
+              // 遷移モーションが無かった/読めなかった/アクションロックで弾かれた。
+              // 待たせる理由が無いので保持ポーズを即当てる（原因は model 側がログ済み）。
+              dwarn(`形態遷移が再生されませんでした: ${transition.group}`);
+              applyHeldPose("遷移なし");
+              playActionMotion();
+              return;
+            }
+            heldPoseTimerRef.current = window.setTimeout(() => {
+              heldPoseTimerRef.current = null;
+              if (applyGenRef.current !== gen) return;
+              applyHeldPose("形態遷移の完了後");
+            }, duration * 1000);
+            // 遷移の開始が確定してから重ねる（理由は playActionMotion のコメント）
+            playActionMotion();
+          });
+      } else {
+        model.setIdleMix(idleMix, 0);
+      }
     }
 
+    if (!playedTransition) {
+      applyHeldPose("即時");
+      playActionMotion();
+    }
+
+    return () => {
+      // 次の apply（またはアンマウント）が来たら、遷移待ちの予約は捨てる
+      if (heldPoseTimerRef.current !== null) {
+        window.clearTimeout(heldPoseTimerRef.current);
+        heldPoseTimerRef.current = null;
+      }
+    };
   }, [motion, expression, formKey, modelId, modelReady]);
 
   // ====== リップシンク（audioStream ごとに WebAudio グラフを作り直す） ======
