@@ -237,7 +237,7 @@ function showImageTool(manifest) {
   };
 }
 
-const CHAT_MODEL = "gpt-5-nano";
+const CHAT_MODEL = "gpt-6-luna";
 
 /**
  * 返答モデル(R)のツール往復上限。これを使い切ったらツール無しで最終応答を取りに行く。
@@ -256,14 +256,43 @@ const MAX_TOOL_ROUNDS = 2;
  * ここで tool_choice:"none" を足してはいけない: tools の無いリクエストに
  * tool_choice を付けると API に弾かれる（"only allowed when 'tools' are specified"）。
  */
+/**
+ * どの API でモデルを呼ぶか（環境変数 LABCHAT_OPENAI_API で切り替え）。
+ *
+ *   "responses"（既定）… /v1/responses。reasoning_effort は呼び出し側の値（low）のまま。
+ *   "chat"            … 従来の /v1/chat/completions。reasoning_effort は常に "none" に
+ *                        上書きする。gpt-6-luna はこの API で「function tools +
+ *                        reasoning_effort」を受け付けず、許されるのは none だけだから。
+ *
+ * chat は速いが考えずに答える。T の判断は effort に敏感で（minimal で 16/16 → 7/16 を
+ * 実測済み）、none ではさらに崩れうる。既定を responses にしているのはそのため。
+ */
+const OPENAI_API_MODE = (() => {
+  const v = (process.env.LABCHAT_OPENAI_API ?? "responses").trim().toLowerCase();
+  if (v === "responses" || v === "chat") return v;
+  console.warn(`[llm] LABCHAT_OPENAI_API="${v}" は不明な値なので "responses" を使います（responses | chat）`);
+  return "responses";
+})();
+
 async function postChatCompletions(body, signal) {
-  const r = await fetch("https://api.openai.com/v1/chat/completions", {
+  const useChat = OPENAI_API_MODE === "chat";
+  // gpt-6-luna は /v1/chat/completions では「function tools + reasoning_effort」を
+  // 受け付けない（"use /v1/responses or set reasoning_effort to 'none'"）。
+  // responses モードでは送り先を Responses API に替え、入出力をここで Chat Completions の
+  // 形に相互変換する。呼び出し側（R のループ、T、検索報告）は従来の形のまま読み書きできる。
+  const url = useChat
+    ? "https://api.openai.com/v1/chat/completions"
+    : "https://api.openai.com/v1/responses";
+  const payload = useChat
+    ? { ...body, reasoning_effort: "none" }
+    : chatBodyToResponses(body);
+  const r = await fetch(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
     signal,
   });
   const raw = await r.text();
@@ -273,7 +302,80 @@ async function postChatCompletions(body, signal) {
     err.raw = raw;
     throw err;
   }
-  return JSON.parse(raw);
+  return useChat ? JSON.parse(raw) : responsesToChatCompletion(JSON.parse(raw));
+}
+
+/** Chat Completions 形式のリクエストを Responses API 形式に変換する。 */
+function chatBodyToResponses(body) {
+  const input = [];
+  for (const m of body.messages ?? []) {
+    if (m.role === "tool") {
+      input.push({ type: "function_call_output", call_id: m.tool_call_id, output: String(m.content ?? "") });
+      continue;
+    }
+    if (m.role === "assistant") {
+      if (m.content) input.push({ role: "assistant", content: m.content });
+      for (const tc of m.tool_calls ?? []) {
+        input.push({
+          type: "function_call",
+          call_id: tc.id,
+          name: tc.function?.name,
+          arguments: tc.function?.arguments ?? "{}",
+        });
+      }
+      continue;
+    }
+    input.push({ role: m.role, content: m.content ?? "" });
+  }
+
+  const out = { model: body.model, input, store: false };
+  if (body.reasoning_effort) out.reasoning = { effort: body.reasoning_effort };
+  if (body.tools) {
+    // Responses の function tool は入れ子にならない。strict の既定値も Chat と違う
+    // （Responses は true）ので、明示されていなければ Chat と同じ false に揃える。
+    out.tools = body.tools.map((t) =>
+      t.type === "function" && t.function
+        ? {
+            type: "function",
+            name: t.function.name,
+            description: t.function.description,
+            parameters: t.function.parameters,
+            strict: t.function.strict ?? false,
+          }
+        : t,
+    );
+  }
+  if (body.tool_choice !== undefined) {
+    const tc = body.tool_choice;
+    out.tool_choice = typeof tc === "object" && tc?.function
+      ? { type: "function", name: tc.function.name }
+      : tc;
+  }
+  if (body.parallel_tool_calls !== undefined) out.parallel_tool_calls = body.parallel_tool_calls;
+  return out;
+}
+
+/** Responses API の応答を Chat Completions の `choices[0].message` 形に戻す。 */
+function responsesToChatCompletion(resp) {
+  let content = "";
+  const toolCalls = [];
+  for (const item of resp.output ?? []) {
+    if (item.type === "message") {
+      for (const c of item.content ?? []) {
+        if (c.type === "output_text") content += c.text ?? "";
+      }
+    } else if (item.type === "function_call") {
+      toolCalls.push({
+        id: item.call_id,
+        type: "function",
+        function: { name: item.name, arguments: item.arguments ?? "{}" },
+      });
+    }
+    // reasoning アイテムは捨てる（store:false で持ち回らない）
+  }
+  const message = { role: "assistant", content: content || null };
+  if (toolCalls.length) message.tool_calls = toolCalls;
+  return { choices: [{ message }], usage: resp.usage, raw_response: resp };
 }
 
 /**
@@ -1047,6 +1149,11 @@ function buildReplyContext({ useEnglish, displayedImageId }) {
     role: "system",
     content: useEnglish
       ? "You are a voice assistant that speaks naturally and concisely in English. If necessary, you can call tools (todo_*) in response to user requests."
+        + " The parenthesised note at the end of a user message (current time, and for the microphone array"
+        + " \"speaker: mic-array source #N, azimuth …, elevation …, power …\") is added by the system, not said by the user."
+        + " Never read it out or mention it. A different source number or direction may mean a different person is speaking."
+        + " The azimuth is seen from you (the avatar): 0° is straight ahead of you, positive angles are to your left,"
+        + " negative angles to your right (+90° = your left side, -90° = your right side)."
         + " Your reply is spoken aloud and shown as a subtitle, so write it the way you would SAY it, in a conversational tone:"
         + " short turns of a few sentences, plain spoken language, contractions, and a natural follow-up or question when it fits."
         + " Never use markdown, bullet lists, numbered lists, headings, code blocks or emoji — they cannot be read aloud."
@@ -1074,6 +1181,11 @@ function buildReplyContext({ useEnglish, displayedImageId }) {
         + "\nCurrent TODOs:\n" + todoListText
         + displayedNoteEn
       : "あなたは日本語で自然に短めに話す音声アシスタントです。ユーザーの依頼に応じて必要ならツールを呼び出す。"
+        + " ユーザー発話の末尾の括弧書き（現在時刻、マイクアレイの話者情報 speaker: 音源番号・方位・仰角・パワー）は"
+        + "システムが付けた注記で、ユーザーが言った言葉ではない。読み上げず、話題にもしない。"
+        + "音源番号や方位が前の発話と違えば、別の人が話している可能性がある。"
+        + "方位（azimuth）はあなた（アバター）から見た角度で、正面が0°、左側が正、右側が負"
+        + "（+90°はあなたの左真横、-90°は右真横）。"
         + " 返答は音声で読み上げられ、字幕としても表示される。書き言葉ではなく、実際に声に出して話すとおりの会話調で書くこと:"
         + "敬体（です・ます）で、1回の発話は数文程度に収め、相づちや聞き返し、「〜ですね」「〜しましょうか」のような自然な話し言葉を使う。"
         + "箇条書き・番号付きリスト・見出し・Markdown記法・コードブロック・絵文字は読み上げられないので絶対に使わない。"
@@ -1374,6 +1486,11 @@ app.listen(8787, "0.0.0.0", () => {
     .filter((i) => i && i.family === "IPv4" && !i.internal)
     .map((i) => i.address);
   console.log("Backend listening on http://localhost:8787");
+  console.log(
+    `  LLM: ${CHAT_MODEL} via ${OPENAI_API_MODE === "chat"
+      ? "/v1/chat/completions (reasoning_effort=none)"
+      : `/v1/responses (reasoning_effort R=${REPLY_REASONING_EFFORT}, T=${STAGE_REASONING_EFFORT})`}  [LABCHAT_OPENAI_API=${OPENAI_API_MODE}]`,
+  );
   for (const addr of lanAddrs) {
     console.log(`  (LAN)         http://${addr}:8787`);
   }

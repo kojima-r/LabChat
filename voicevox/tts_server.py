@@ -11,7 +11,8 @@ from typing import Optional, Iterator
 from fastapi import FastAPI, Body
 from fastapi.responses import StreamingResponse, JSONResponse
 
-from voicevox_core import AccelerationMode, UserDictWord
+#from voicevox_core import AccelerationMode, UserDictWord
+from voicevox_core import UserDictWord
 from voicevox_core.blocking import Onnxruntime, OpenJtalk, Synthesizer, UserDict, VoiceModelFile
 
 import subprocess
@@ -36,7 +37,8 @@ VVM_PATH = Path(os.environ.get("VOICEVOX_VVM", "./model.vvm"))
 DICT_DIR = Path(os.environ.get("OPENJTALK_DICT_DIR", "./open_jtalk_dic_utf_8-1.11"))
 ONNXRUNTIME_PATH = os.environ.get(
     "ONNXRUNTIME_LIB",
-    f"./voicevox_core/example/python/onnxruntime/lib/{Onnxruntime.LIB_VERSIONED_FILENAME}",
+    #f"./voicevox_core/example/python/onnxruntime/lib/{Onnxruntime.LIB_VERSIONED_FILENAME}",
+    f"./voicevox_core/example/python/onnxruntime/lib/{Onnxruntime.LIB_RECOMMENDED_VERSIONED_FILENAME}",
 )
 MODE = os.environ.get("VOICEVOX_MODE", "AUTO")  # AUTO / CPU / GPU
 USER_DICT_PATH = Path(os.environ.get("VOICEVOX_USER_DICT", "./user_dict.json"))

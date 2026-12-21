@@ -3,6 +3,12 @@ import "./App.css";
 import TodoPanel from "./components/TodoPanel";
 import { decodeVowelTimelineHeader } from "./cubism/vowelMouth";
 import { sameViewTransform } from "./cubism/viewTween";
+import {
+  connectArrayX,
+  describeArrayXMeta,
+  type ArrayXConnection,
+  type ArrayXUtteranceMeta,
+} from "./arrayx";
 import type { LipSyncTimeline } from "./components/Live2DCanvas";
 import {
   AVATAR_EXPRESSIONS,
@@ -375,6 +381,8 @@ type ChatMessage = {
     sttMs?: number;
     chatMs?: number;
     ttsMs?: number;
+    /** MicArrayX から来た発話なら、その音源の情報 */
+    arrayx?: ArrayXUtteranceMeta;
   };
 };
 
@@ -404,6 +412,11 @@ function App() {
   const [textInput, setTextInput] = useState("");
 
   const wsRef = useRef<WebSocket | null>(null);
+  // MicArrayX の SSE 接続。isMicOn は「音声入力が生きている」の意味で両方の入力に共通、
+  // どちらの入力かは inputSource で区別する（停止はどちらも stopMic）。
+  const arrayxRef = useRef<ArrayXConnection | null>(null);
+  const [inputSource, setInputSource] = useState<"mic" | "arrayx" | null>(null);
+  const [arrayxStatus, setArrayxStatus] = useState<string>("");
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
@@ -512,7 +525,7 @@ function App() {
   const stageImageByTurnRef = useRef<Map<number, ImageInfo>>(new Map());
 
   // turnId ごとの計測結果を保持
-  type Latency = { sttMs?: number; chatMs?: number; ttsMs?: number };
+  type Latency = { sttMs?: number; chatMs?: number; ttsMs?: number; arrayx?: ArrayXUtteranceMeta };
   const latencyByTurnRef = useRef<Map<number, Latency>>(new Map());
 
   // TTS ストリーミング再生 ON/OFF
@@ -535,6 +548,13 @@ function App() {
   useEffect(() => {
     aiPhaseRef.current = aiPhase;
   }, [aiPhase]);
+
+  // ArrayX 入力中に English conversation を切り替えたら、MicArrayX 側の書き起こし言語も
+  // 追従させる。開始時の言語は startArrayX が渡す。effect は最新の render で走るので、
+  // ターン処理のように開始時の値に固定されない。
+  useEffect(() => {
+    arrayxRef.current?.setLanguage(isEnglishConversation ? "en" : "ja");
+  }, [isEnglishConversation]);
 
   useEffect(() => {
     failedImagesRef.current = failedImages;
@@ -798,6 +818,79 @@ function App() {
 
   
 
+  // ---- 書き起こしの受け口（ブラウザのマイク / MicArrayX で共通） ----
+  //
+  // どちらも「途中経過 → 確定」の2段で届くので、そこから先（barge-in、partial 表示、
+  // 短すぎる発話の除外、ターン開始）は1か所にまとめる。マイク側の ws.onmessage と
+  // ArrayX 側の SSE ハンドラはどちらも開始時に1回だけ張られるので、ここで読む state は
+  // 開始時点のレンダーの値で固定される（CLAUDE.md の frozen closure と同じ事情）。
+  const onTranscriptPartial = (update: (prev: string) => string) => {
+    // 「発話開始」を検知：最初の delta が来た瞬間を開始時刻にする
+    if (utteranceStartMsRef.current === null) {
+      utteranceStartMsRef.current = performance.now();
+    }
+
+    // barge-in ON なら、話し始めた瞬間に TTS 停止
+    if (bargeInEnabled) {
+      stopTtsImmediately();
+    }
+
+    setPartial((prev) => update(prev).slice(-2000));
+  };
+
+  const onTranscriptFinal = (text: string, sttMs: number | undefined, arrayx?: ArrayXUtteranceMeta) => {
+    // utterance が終わったので partial はクリア
+    setPartial("");
+
+    if (!text) return;
+
+    // 短い相づちは「(ignored)」として表示
+    const ignored = sttMs != null && sttMs < MIN_UTTERANCE_MS;
+    const label = arrayx ? `[#${arrayx.sourceId}${arrayx.azimuthDeg != null ? ` ${Math.round(arrayx.azimuthDeg)}°` : ""}] ${text}` : text;
+
+    setFinals((prev) => [
+      ignored ? `${label}  (ignored: ${Math.round(sttMs)}ms)` : label,
+      ...prev,
+    ].slice(0, 50));
+
+    const myTurnId = ++turnIdRef.current;
+    latencyByTurnRef.current.set(myTurnId, { sttMs, arrayx });
+
+    // MIN_UTTERANCE_MS ms 未満は Chat/TTS に送らない
+    if (ignored) return;
+
+    setAiPhase("thinking");
+    console.log("Final utterance:", text, "turnId:", myTurnId, arrayx ?? "");
+    // 途切れたところで非同期に Chat -> TTS（STTストリーミングは継続）
+    void handleUtteranceFinal(text, myTurnId);
+  };
+
+  // MicArrayX（マイクアレイ）の音源別書き起こしをマイクの代わりに使う。
+  // 書き起こし自体は MicArrayX サーバーが OpenAI Realtime で行うので、ここは結果を受けるだけ。
+  const startArrayX = () => {
+    setError(null);
+    if (isMicOn) return;
+    setArrayxStatus("connecting…");
+    arrayxRef.current = connectArrayX({
+      onPartial: (text) => {
+        // サーバーは累積テキストを送ってくるので、足さずに置き換える
+        onTranscriptPartial(() => text);
+      },
+      onFinal: (text, meta) => {
+        utteranceStartMsRef.current = null;
+        onTranscriptFinal(text.trim(), meta.durationMs, meta);
+      },
+      onStatus: (m) => setArrayxStatus(m),
+      onError: (m) => {
+        setArrayxStatus("error");
+        setError(m);
+      },
+    }, undefined, { language: isEnglishConversation ? "en" : "ja" });
+    setInputSource("arrayx");
+    setIsMicOn(true);
+    setAiPhase("listening");
+  };
+
   const connectRealtimeTranscription = async () => {
     const token = await getEphemeralToken();
     console.log("Got ephemeral token:", token);
@@ -841,54 +934,16 @@ function App() {
         const msg = JSON.parse(ev.data as string);
         console.log("WS message:", msg);
         if (msg.type === "conversation.item.input_audio_transcription.delta") {
-          const deltaText = msg.delta ?? "";
-
-          // 「発話開始」を検知：最初の delta が来た瞬間を開始時刻にする
-          if (utteranceStartMsRef.current === null) {
-            utteranceStartMsRef.current = performance.now();
-          }
-
-          // barge-in ON なら、話し始めた瞬間に TTS 停止
-          if (bargeInEnabled) {
-            stopTtsImmediately();
-          }
-
-          setPartial((prev) => (prev + deltaText).slice(-2000));
+          onTranscriptPartial((prev) => prev + (msg.delta ?? ""));
           return;
         }
 
         if (msg.type === "conversation.item.input_audio_transcription.completed") {
-          const text: string = (msg.transcript ?? "").trim();
-
-          // utterance が終わったので partial はクリア
-          setPartial("");
-
           // 発話時間計測
           const startedAt = utteranceStartMsRef.current;
           utteranceStartMsRef.current = null;
           const sttMs = startedAt ? Math.round(performance.now() - startedAt) : undefined;
-          
-          
-          if (!text) return;
-
-          // 短い相づちは「(ignored)」として表示
-          const ignored = sttMs != null && sttMs < MIN_UTTERANCE_MS;
-
-          setFinals((prev) => [
-            ignored ? `${text}  (ignored: ${Math.round(sttMs)}ms)` : text,
-            ...prev,
-          ].slice(0, 50));
-
-          const myTurnId = ++turnIdRef.current;
-          latencyByTurnRef.current.set(myTurnId, { sttMs });
-
-          // MIN_UTTERANCE_MS ms 未満は Chat/TTS に送らない
-          if (ignored) return;
-
-          setAiPhase("thinking");
-          console.log("Final utterance:", text, "turnId:", myTurnId);
-          // 途切れたところで非同期に Chat -> TTS（STTストリーミングは継続）
-          void handleUtteranceFinal(text, myTurnId);
+          onTranscriptFinal((msg.transcript ?? "").trim(), sttMs);
           return;
         }
 
@@ -936,6 +991,7 @@ function App() {
     source.connect(processor);
     processor.connect(audioCtx.destination);
 
+    setInputSource("mic");
     setIsMicOn(true);
     setAiPhase("listening");
   };
@@ -968,6 +1024,10 @@ function App() {
       } catch {}
       wsRef.current = null;
     }
+    arrayxRef.current?.close();
+    arrayxRef.current = null;
+    setInputSource(null);
+    setArrayxStatus("");
     // 発話時間もリセット
     utteranceStartMsRef.current = null;
     // 全部止める
@@ -1219,8 +1279,12 @@ function App() {
       const userMsg: ChatMessage = {
         id: `u-${turnId}`,
         role: "user",
-        content: utterance + " (Current time: " + getJstIsoString() + ")",
-        meta: { sttMs: lat0.sttMs },
+        content:
+          utterance
+          + " (Current time: " + getJstIsoString()
+          + (lat0.arrayx ? "; " + describeArrayXMeta(lat0.arrayx) : "")
+          + ")",
+        meta: { sttMs: lat0.sttMs, arrayx: lat0.arrayx },
       };
       setMessages((prev) => {
         historyForChat = [...prev, userMsg];
@@ -1908,12 +1972,21 @@ function App() {
         </div>
         <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
           {!isMicOn ? (
-            <button onClick={() => void startMic()}>🎙️ Start Mic</button>
+            <>
+              <button onClick={() => void startMic()}>🎙️ Start Mic</button>
+              <button onClick={startArrayX} title="MicArrayX サーバーの音源別書き起こしを受け取る">
+                📡 Start ArrayX
+              </button>
+            </>
           ) : (
             <button onClick={() => void stopMic()}>■ Stop</button>
           )}
           <span style={{ opacity: 0.8 }}>
-            {isMicOn ? "Listening (server_vad detects pauses)" : "Stopped"}
+            {!isMicOn
+              ? "Stopped"
+              : inputSource === "arrayx"
+                ? `ArrayX: ${arrayxStatus || "connecting…"}`
+                : "Listening (server_vad detects pauses)"}
           </span>
           {/* barge-in ON/OFF */}
           <div style={{ marginTop: 12 }}>
@@ -2413,6 +2486,14 @@ function App() {
                   {m.meta && (
                   <div style={{ fontSize: 11, opacity: 0.8, marginTop: 6 }}>
                     {m.role === "user" && m.meta.sttMs != null && <span>STT: {m.meta.sttMs}ms</span>}
+                    {m.role === "user" && m.meta.arrayx && (
+                      <span style={{ marginLeft: 10 }}>
+                        ArrayX #{m.meta.arrayx.sourceId}
+                        {m.meta.arrayx.azimuthDeg != null && ` az ${Math.round(m.meta.arrayx.azimuthDeg)}°`}
+                        {m.meta.arrayx.elevationDeg != null && ` el ${Math.round(m.meta.arrayx.elevationDeg)}°`}
+                        {m.meta.arrayx.powerDb != null && ` ${m.meta.arrayx.powerDb.toFixed(1)}dB`}
+                      </span>
+                    )}
                     {m.role === "assistant" && (
                       <>
                         {m.meta.chatMs != null && <span>Chat: {m.meta.chatMs}ms</span>}

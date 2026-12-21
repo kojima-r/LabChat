@@ -44,7 +44,22 @@ export default defineConfig({
   },
   server: {
     host: lanMode ? true : undefined,
+    watch: {
+      // MicArrayX/ は別プロセスの Python プロジェクト（.venv 入り）。監視対象に入ると
+      // inotify の上限を食い尽くして dev サーバーが ENOSPC で落ちる（実測）。
+      ignored: ["**/MicArrayX/**", "**/.venv*/**", "**/agents/**", "**/voicevox/**"],
+    },
     proxy: {
+      // MicArrayX（MicArrayX/micarrayx/online/server.py）の SSE / 書き起こし API。
+      // ブラウザから直接叩かずに中継するのは、LAN モード（HTTPS）から http の
+      // サーバーへは mixed content で繋がらないため。既定ポート 8000 は
+      // agents/arxiv_agent と同じなので、併用するなら片方を --port で動かして
+      // LABCHAT_ARRAYX_URL で指す。
+      "/arrayx": {
+        target: process.env.LABCHAT_ARRAYX_URL ?? "http://127.0.0.1:8000",
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/arrayx/, ""),
+      },
       "/api": {
         target: "http://localhost:8787",
         changeOrigin: true,

@@ -1,3 +1,3 @@
 . ../.env
 echo $OPENAI_API_KEY
-OPENAI_API_KEY=$OPENAI_API_KEY npm run dev
+LABCHAT_OPENAI_API=chat OPENAI_API_KEY=$OPENAI_API_KEY npm run dev
