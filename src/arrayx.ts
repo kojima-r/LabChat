@@ -31,7 +31,10 @@ export type ArrayXUtteranceMeta = {
   powerDb?: number;
   /** その音源の書き起こしセッションを始めた時刻（UNIX 秒） */
   sessionStartedAt?: number;
-  /** delta を最初に受けてから final までの経過 [ms]（delta が来なかったら undefined） */
+  /**
+   * 発話の長さ [ms]。MicArrayX が送る voiced_seconds（声があった時間）。
+   * それが無い旧版では、途中結果を最初に受けてから確定までの経過（途中結果が無ければ undefined）。
+   */
   durationMs?: number;
 };
 
@@ -69,7 +72,15 @@ type Session = {
   state: string;
   error: string | null;
   started_at?: number;
-  utterances: { item_id: string; text: string; final: boolean }[];
+  utterances: {
+    item_id: string;
+    text: string;
+    final: boolean;
+    /** MicArrayX が送った音声の長さ（前後の余白込み）。旧版の MicArrayX には無い */
+    duration_seconds?: number;
+    /** そのうち声があった時間（エネルギーゲートを超えた分）＝話していた長さ */
+    voiced_seconds?: number;
+  }[];
 };
 
 export const ARRAYX_BASE = "/arrayx";
@@ -183,7 +194,13 @@ export function connectArrayX(
         const firstAt = prev?.firstAt ?? (u.text ? now : undefined);
         if (u.final) {
           seen.set(u.item_id, { text: u.text, final: true, firstAt });
-          const durationMs = firstAt != null ? Math.round(now - firstAt) : undefined;
+          // 発話の長さは MicArrayX が送ってくる「声があった時間」を使う。途中結果の到着から
+          // 確定までの時間で代用すると、途中結果が来ないまま確定する（ローカル ASR の短い発話）
+          // と 0ms になり、MIN_UTTERANCE_MS で相づち扱いされて返答が作られなかった。
+          // 旧版の MicArrayX（値なし）のときだけ従来の計り方にし、途中結果が無ければ「不明」にする。
+          const durationMs = typeof u.voiced_seconds === "number"
+            ? Math.round(u.voiced_seconds * 1000)
+            : prev?.firstAt != null ? Math.round(now - prev.firstAt) : undefined;
           handlers.onFinal(u.text, metaFor(s, u.item_id, durationMs));
         } else if (u.text !== prev?.text) {
           seen.set(u.item_id, { text: u.text, final: false, firstAt });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import "./App.css";
 import TodoPanel from "./components/TodoPanel";
+import ConnectionsPanel from "./components/ConnectionsPanel";
 import { decodeVowelTimelineHeader } from "./cubism/vowelMouth";
 import { sameViewTransform } from "./cubism/viewTween";
 import {
@@ -1036,6 +1037,27 @@ function App() {
     stopTtsImmediately(); // これで idle/listening は中で整う
     setAiPhase("idle");
   };
+
+  // 接続先パネルから「この入力を張り直して」と頼まれたとき用。stopMic の直後に start* を
+  // 呼ぶと、その closure の isMicOn はまだ true のままで start* が何もせず戻るので、
+  // stopMic を最後まで待って（途中の await の後で aiPhase を idle に戻すため、先に開始すると
+  // 上書きされる）から要求を ref に置き、tick を進めて次の render の effect で開始する。
+  const restartInputRef = useRef<"mic" | "arrayx" | null>(null);
+  const [restartInputTick, setRestartInputTick] = useState(0);
+  const restartInput = async (kind: "mic" | "arrayx") => {
+    if (!isMicOn || inputSource !== kind) return;
+    await stopMic();
+    restartInputRef.current = kind;
+    setRestartInputTick((n) => n + 1);
+  };
+  useEffect(() => {
+    const kind = restartInputRef.current;
+    if (!kind || isMicOn) return;
+    restartInputRef.current = null;
+    if (kind === "arrayx") startArrayX();
+    else void startMic().catch((e) => setError(String(e?.message ?? e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restartInputTick, isMicOn]);
 
   
   const sendTextToChat = (text: string) => {　//todolist から呼ばれる
@@ -2513,6 +2535,13 @@ function App() {
           refreshKey={todoRefreshKey}
           onDueNotification={(text) => sendTextToChat(text)}
           isEnglishConversation={isEnglishConversation}
+        />
+        {/* ---- 接続先一覧（パネルの一番下。Host/Port の変更と再接続） ---- */}
+        <ConnectionsPanel
+          isEnglish={isEnglishConversation}
+          inputSource={isMicOn ? inputSource : null}
+          onRestartInput={(kind) => void restartInput(kind)}
+          liveNotes={inputSource === "arrayx" && arrayxStatus ? { arrayx: `ArrayX: ${arrayxStatus}` } : undefined}
         />
       </div>
     </>

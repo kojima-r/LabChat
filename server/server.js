@@ -17,7 +17,32 @@ if (!OPENAI_API_KEY) {
   console.error("OPENAI_API_KEY is missing");
   process.exit(1);
 }
-const PY_TTS_BASE = process.env.PY_TTS_BASE ?? "http://localhost:5005";
+// VOICEVOX の接続先。パネル（PUT /api/connections/voicevox）から起動中に変えられるので let。
+// 保存先は .labchat/server-targets.json（.gitignore 済み）。既定値に戻すとキーごと消す。
+const PY_TTS_DEFAULT = process.env.PY_TTS_BASE ?? "http://localhost:5005";
+const SERVER_TARGETS_STORE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../.labchat/server-targets.json",
+);
+function normalizeTargetUrl(value) {
+  try {
+    const u = new URL(String(value).trim());
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) return null;
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+const savedServerTargets = (() => {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SERVER_TARGETS_STORE, "utf8"));
+    const v = normalizeTargetUrl(raw?.voicevox ?? "");
+    return v ? { voicevox: v } : {};
+  } catch {
+    return {};
+  }
+})();
+let PY_TTS_BASE = savedServerTargets.voicevox ?? PY_TTS_DEFAULT;
 const MCP_PYTHON = process.env.MCP_PYTHON ?? "python";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_REFERENCE_SERVER =
@@ -1476,6 +1501,83 @@ app.post("/api/tts", async (req, res) => {
   } catch (e) {
     res.status(500).json({ error: String(e) });
   }
+});
+
+// ---- 接続先一覧（パネル用） ----
+// Express が自分で繋ぎに行く先だけをここで扱う。/api と /arrayx の行き先は Vite の
+// 中継なので vite.config.ts の /__labchat/connections 側にある。
+async function probeUrl(url) {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(1500) });
+    let detail;
+    try {
+      const j = await r.json();
+      if (j && typeof j === "object" && j.features) detail = `features=${[].concat(j.features).join(",")}`;
+    } catch {}
+    return { reachable: true, httpStatus: r.status, ...(detail ? { detail } : {}) };
+  } catch (e) {
+    const error = e?.name === "TimeoutError" ? "timeout" : (e?.cause?.code ?? e?.message ?? String(e));
+    return { reachable: false, error };
+  }
+}
+
+async function describeVoicevox() {
+  return {
+    id: "voicevox",
+    url: PY_TTS_BASE,
+    defaultUrl: PY_TTS_DEFAULT,
+    saved: savedServerTargets.voicevox !== undefined,
+    status: await probeUrl(`${PY_TTS_BASE}/health`),
+  };
+}
+
+function describeMcp() {
+  return {
+    id: "mcp",
+    url: `stdio: ${MCP_PYTHON} ${path.relative(path.resolve(__dirname, ".."), MCP_REFERENCE_SERVER)}`,
+    // 子プロセスは初回の文献検索で起動する（getMcpClient）。未起動は異常ではない。
+    status: mcpClientPromise ? { reachable: true, detail: "started" } : { reachable: null, detail: "not started" },
+  };
+}
+
+app.get("/api/connections", async (_req, res) => {
+  res.json({ connections: [await describeVoicevox(), describeMcp()] });
+});
+
+app.put("/api/connections/voicevox", async (req, res) => {
+  const raw = req.body?.url;
+  let next = PY_TTS_DEFAULT;
+  if (raw != null) {
+    next = normalizeTargetUrl(raw);
+    if (!next) return res.status(400).json({ error: `invalid url: ${raw}` });
+  }
+  PY_TTS_BASE = next;
+  if (next === PY_TTS_DEFAULT) delete savedServerTargets.voicevox;
+  else savedServerTargets.voicevox = next;
+  try {
+    fs.mkdirSync(path.dirname(SERVER_TARGETS_STORE), { recursive: true });
+    fs.writeFileSync(SERVER_TARGETS_STORE, JSON.stringify(savedServerTargets, null, 2) + "\n");
+  } catch (e) {
+    console.warn("[connections] 保存に失敗:", e);
+  }
+  console.log(`[connections] VOICEVOX -> ${PY_TTS_BASE}`);
+  res.json(await describeVoicevox());
+});
+
+// MCP の子プロセスを作り直す。次の文献検索で新しく spawn されるので、
+// reference_search.py を編集したときに Express ごと再起動しなくて済む。
+app.post("/api/connections/mcp/reconnect", async (_req, res) => {
+  const old = mcpClientPromise;
+  mcpClientPromise = null;
+  if (old) {
+    try {
+      await (await old).close();
+    } catch (e) {
+      console.warn("[connections] MCP の終了でエラー:", e?.message ?? e);
+    }
+  }
+  console.log("[connections] MCP クライアントを破棄（次の検索で再起動）");
+  res.json(describeMcp());
 });
 
 // 0.0.0.0 を明示。フロントエンド (Vite) はこのサーバーへ /api を server-side でプロキシ
